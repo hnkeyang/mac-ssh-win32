@@ -87,24 +87,46 @@ void mactelnet_set_callbacks(mactelnet_data_cb_t data_cb, mactelnet_status_cb_t 
 	callback_userdata = userdata;
 }
 
+/* Send a MAC-Telnet datagram.
+ *
+ * Use the limited broadcast address 255.255.255.255 instead of the subnet
+ * broadcast: mactelnetd only accepts packets its IP stack considers local,
+ * and a subnet broadcast of the client's NIC is not local when client and
+ * device are on the same L2 segment but in different subnets. */
+static int send_broadcast(const unsigned char *data, int len)
+{
+	struct sockaddr_in addr;
+	int result;
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(MT_MACTELNET_PORT);
+	addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+	result = sendto(macsend, (char *)data, len, 0,
+		(struct sockaddr *)&addr, sizeof(addr));
+
+	/* Fall back to the interface broadcast if the stack refuses to send
+	 * a limited broadcast from a socket bound to a specific address. */
+	if (result == SOCKET_ERROR && outiface) {
+		addr.sin_addr = outiface->ipv4_bcast;
+		result = sendto(macsend, (char *)data, len, 0,
+			(struct sockaddr *)&addr, sizeof(addr));
+	}
+
+	return result;
+}
+
 /* Send UDP packet */
 static int send_udp(struct mt_packet *packet, int retransmit, mactelnet_conn_t *conn)
 {
 	int sent_bytes;
 	struct mt_mactelnet_hdr hdr = { };
-	struct sockaddr_in socket_address;
 	
 	/* Clear keepalive counter */
 	keepalive_counter = 0;
 	
-	/* Init SendTo struct */
-	memset(&socket_address, 0, sizeof(socket_address));
-	socket_address.sin_family = AF_INET;
-	socket_address.sin_port = htons(MT_MACTELNET_PORT);
-	socket_address.sin_addr = outiface->ipv4_bcast;
-	
-	sent_bytes = sendto(macsend, (char *)packet->data, packet->size, 0, 
-		(struct sockaddr*)&socket_address, sizeof(socket_address));
+	sent_bytes = send_broadcast(packet->data, packet->size);
 	
 	/* Retransmit logic */
 	if (retransmit) {
@@ -115,8 +137,7 @@ static int send_udp(struct mt_packet *packet, int retransmit, mactelnet_conn_t *
 				if (result > 0 && handle_packet(&hdr, result, conn) == MT_PTYPE_ACK)
 					return sent_bytes;
 			}
-			sendto(macsend, (char *)packet->data, packet->size, 0,
-				(struct sockaddr*)&socket_address, sizeof(socket_address));
+			send_broadcast(packet->data, packet->size);
 		}
 		
 		if (status_callback)
@@ -419,7 +440,6 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 {
 	struct mt_packet pkt;
 	struct mt_mactelnet_hdr hdr = { };
-	struct sockaddr_in socket_address;
 	int i;
 	
 	if (!conn->connected)
@@ -434,14 +454,8 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 	outcounter += len;
 	keepalive_counter = 0;
 	
-	memset(&socket_address, 0, sizeof(socket_address));
-	socket_address.sin_family = AF_INET;
-	socket_address.sin_port = htons(MT_MACTELNET_PORT);
-	socket_address.sin_addr = outiface->ipv4_bcast;
-	
 	/* Initial send */
-	sendto(macsend, (char *)pkt.data, pkt.size, 0,
-		(struct sockaddr *)&socket_address, sizeof(socket_address));
+	send_broadcast(pkt.data, pkt.size);
 	
 	/* Retransmit loop using a LOCAL fd_set to avoid the global selectset race.
 	 * conn_cs is held, so the background thread is blocked: we are the sole
@@ -466,8 +480,7 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 			}
 		} else {
 			/* Timeout — retransmit */
-			sendto(macsend, (char *)pkt.data, pkt.size, 0,
-				(struct sockaddr *)&socket_address, sizeof(socket_address));
+			send_broadcast(pkt.data, pkt.size);
 			keepalive_counter = 0;
 		}
 	}
