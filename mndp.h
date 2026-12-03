@@ -33,10 +33,12 @@ extern struct list_head mndphosts;
 
 struct mndphost {
 	unsigned char *address;
+	unsigned int if_index;
 	char *identity;
 	char *platform;
 	char *version;
 	char *hardware;
+	char *ifname;
 	unsigned int uptime;
 	struct in_addr *ipv4_addr;
 	struct in6_addr *ipv6_local;
@@ -51,7 +53,8 @@ struct mndphost {
 int mndp(int timeout, int batch_mode);
 
 int mndp_discover(int timeout);
-struct mndphost * mndp_lookup(const unsigned char *address);
+struct mndphost * mndp_lookup(const unsigned char *address, unsigned int if_index,
+                              const char *ifname);
 void mndp_free_hosts(void);
 void mndp_list(int timeout, int batch_mode);
 

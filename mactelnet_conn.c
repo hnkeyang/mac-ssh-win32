@@ -209,48 +209,85 @@ static int disconnect(mactelnet_conn_t *conn)
 	return MT_PTYPE_END;
 }
 
-/* Find interface for connection */
-static int find_interface(mactelnet_conn_t *conn, int timeout)
+/* Try to start a session on a single interface */
+static int try_interface(struct net_interface *iface, mactelnet_conn_t *conn, int timeout)
 {
 	struct mt_packet data;
 	struct sockaddr_in local;
 	int opt = 1;
-	struct net_interface *iface;
 	SOCKET mactest;
-	
-	list_for_each_entry(iface, &ifaces, list) {
-		/* Initialize receiving socket on the device chosen */
-		local.sin_family = AF_INET;
-		local.sin_port = htons(conn->source_port);
-		local.sin_addr = iface->ipv4_addr;
-		
-		/* Initialize socket and bind to udp port */
-		mactest = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-		if (mactest == INVALID_SOCKET)
-			continue;
-		
-		setsockopt(mactest, SOL_SOCKET, SO_BROADCAST, (char *)&opt, sizeof(opt));
-		setsockopt(mactest, SOL_SOCKET, SO_REUSEADDR, (char *)&opt, sizeof(opt));
-		
-		if (bind(mactest, (struct sockaddr *)&local, sizeof(local)) == SOCKET_ERROR) {
-			closesocket(mactest);
-			continue;
-		}
-		
-		/* Set the global socket handle and source mac address */
-		macsend = mactest;
-		outiface = iface;
-		
-		/* Send SESSIONSTART message */
-		init_packet(&data, MT_PTYPE_SESSIONSTART, outiface->mac_addr, 
-			conn->server_mac, conn->session_key, 0);
-		send_udp(&data, 0, conn);
-		
-		/* Wait for response */
-		if (net_readable(macrecv, timeout * 1000))
-			return 1;
-		
+
+	/* Initialize receiving socket on the device chosen */
+	local.sin_family = AF_INET;
+	local.sin_port = htons(conn->source_port);
+	local.sin_addr = iface->ipv4_addr;
+
+	/* Initialize socket and bind to udp port */
+	mactest = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (mactest == INVALID_SOCKET)
+		return 0;
+
+	setsockopt(mactest, SOL_SOCKET, SO_BROADCAST, (char *)&opt, sizeof(opt));
+	setsockopt(mactest, SOL_SOCKET, SO_REUSEADDR, (char *)&opt, sizeof(opt));
+
+	if (bind(mactest, (struct sockaddr *)&local, sizeof(local)) == SOCKET_ERROR) {
 		closesocket(mactest);
+		return 0;
+	}
+
+	/* Set the global socket handle and source mac address */
+	macsend = mactest;
+	outiface = iface;
+
+	/* Send SESSIONSTART message */
+	init_packet(&data, MT_PTYPE_SESSIONSTART, outiface->mac_addr,
+		conn->server_mac, conn->session_key, 0);
+	send_udp(&data, 0, conn);
+
+	/* Wait for response */
+	if (net_readable(macrecv, timeout * 1000))
+		return 1;
+
+	closesocket(mactest);
+	macsend = INVALID_SOCKET;
+	outiface = NULL;
+	return 0;
+}
+
+/* Find interface for connection */
+static int find_interface(mactelnet_conn_t *conn, int timeout)
+{
+	struct net_interface *iface;
+
+	/* Device was discovered on a specific interface: only use that one */
+	if (conn->if_index) {
+		iface = net_iface_by_index(conn->if_index);
+
+		if (!iface) {
+			if (status_callback)
+				status_callback(MT_STATUS_ERROR,
+					"Discovery interface not found", callback_userdata);
+			return 0;
+		}
+
+		if (iface->ipv4_addr.s_addr == 0) {
+			if (status_callback)
+				status_callback(MT_STATUS_ERROR,
+					"Interface has no IPv4 address", callback_userdata);
+			return 0;
+		}
+
+		return try_interface(iface, conn, timeout);
+	}
+
+	/* No interface information (manual MAC or unsupported platform):
+	 * probe every usable interface. */
+	list_for_each_entry(iface, &ifaces, list) {
+		if (iface->ipv4_addr.s_addr == 0)
+			continue;
+
+		if (try_interface(iface, conn, timeout))
+			return 1;
 	}
 	return 0;
 }
@@ -282,14 +319,31 @@ static int setup_mac_socket(int port)
 }
 
 /* Connect to server */
-int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac, int timeout)
+int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
+                      int timeout, unsigned int if_index)
 {
 	struct mt_packet data;
 	struct mt_mactelnet_hdr hdr = { };
 	int result;
 	
-	/* Copy server MAC */
+	/* Copy server MAC and preferred interface */
 	memcpy(conn->server_mac, server_mac, ETH_ALEN);
+	conn->if_index = if_index;
+
+	/* Reset any state left over from a previous connection */
+	outiface = NULL;
+	if (macrecv != INVALID_SOCKET) {
+		closesocket(macrecv);
+		macrecv = INVALID_SOCKET;
+	}
+	if (macsend != INVALID_SOCKET) {
+		closesocket(macsend);
+		macsend = INVALID_SOCKET;
+	}
+	outcounter = 0;
+	incounter = 0;
+	keepalive_counter = 0;
+	running = 0;
 	
 	/* Generate random source port and session key */
 	srand((unsigned int)GetTickCount());
@@ -310,6 +364,7 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac, i
 	/* Find interface and send SESSIONSTART */
 	if (!find_interface(conn, timeout)) {
 		closesocket(macrecv);
+		macrecv = INVALID_SOCKET;
 		if (status_callback)
 			status_callback(MT_STATUS_ERROR, "No response from server", callback_userdata);
 		return -1;
@@ -319,7 +374,9 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac, i
 	result = net_recv_packet(macrecv, &hdr, NULL);
 	if (result < 1) {
 		closesocket(macrecv);
+		macrecv = INVALID_SOCKET;
 		closesocket(macsend);
+		macsend = INVALID_SOCKET;
 		if (status_callback)
 			status_callback(MT_STATUS_ERROR, "Connection failed", callback_userdata);
 		return -1;
@@ -328,7 +385,9 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac, i
 	/* Handle first packet */
 	if (handle_packet(&hdr, result, conn) < 0) {
 		closesocket(macrecv);
+		macrecv = INVALID_SOCKET;
 		closesocket(macsend);
+		macsend = INVALID_SOCKET;
 		return -1;
 	}
 	

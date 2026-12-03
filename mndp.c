@@ -41,12 +41,15 @@ LIST_HEAD(mndphosts);
 int mndp_discover(int timeout)
 {
 	int rv, sock, opt = 1, found = 0;
-	struct net_interface *iface;
+	struct net_interface *iface, *rx_iface;
 	struct mndphost *mndphost;
 	struct mt_mndp_info *mndppkt;
-	struct sockaddr_in local, remote;
+	struct sockaddr_in local, remote, from;
 	unsigned char buf[MT_PACKET_LEN];
-	char *address, *identity, *platform, *version, *hardware;
+	unsigned int if_index;
+	char *address, *identity, *platform, *version, *hardware, *ifname;
+
+	memset(&from, 0, sizeof(from));
 
 	local.sin_family = AF_INET;
 	local.sin_port = htons(MT_MNDP_PORT);
@@ -66,6 +69,9 @@ int mndp_discover(int timeout)
 	if (bind(sock, (struct sockaddr *)&local, sizeof(local)) == SOCKET_ERROR)
 		goto err;
 
+	/* Ask the IP stack to report the receiving interface for each packet */
+	net_enable_pktinfo(sock);
+
 	list_for_each_entry(iface, &ifaces, list)
 	{
 		remote.sin_addr = iface->ipv4_bcast;
@@ -84,7 +90,7 @@ int mndp_discover(int timeout)
 		if (rv == 0)
 			break;
 
-		rv = recvfrom(sock, (char *)buf, sizeof(buf), 0, NULL, NULL);
+		rv = net_recv_packet_pktinfo(sock, buf, sizeof(buf), &from, &if_index);
 
 		if (rv == SOCKET_ERROR)
 			continue;
@@ -94,8 +100,16 @@ int mndp_discover(int timeout)
 		if (!mndppkt)
 			continue;
 
+		/* Prefer the index reported by IP_PKTINFO; if it cannot be mapped
+		 * to an enumerated adapter, fall back to the sender's subnet. */
+		if (!net_iface_by_index(if_index))
+		{
+			rx_iface = net_iface_by_source(from.sin_addr);
+			if_index = rx_iface ? rx_iface->index : 0;
+		}
+
 		/* already seen */
-		if (mndp_lookup(mndppkt->address))
+		if (mndp_lookup(mndppkt->address, if_index, mndppkt->ifname))
 			continue;
 
 		mndphost = calloc_a(sizeof(*mndphost), &address, ETH_ALEN,
@@ -103,6 +117,7 @@ int mndp_discover(int timeout)
 			&platform, mndppkt->platform ? 1 + strlen(mndppkt->platform) : 0,
 			&version,  mndppkt->version  ? 1 + strlen(mndppkt->version)  : 0,
 			&hardware, mndppkt->hardware ? 1 + strlen(mndppkt->hardware) : 0,
+			&ifname,   mndppkt->ifname[0] ? 1 + strlen(mndppkt->ifname)  : 0,
 			NULL);
 
 		if (!mndphost)
@@ -110,6 +125,7 @@ int mndp_discover(int timeout)
 
 		mndphost->uptime  = mndppkt->uptime;
 		mndphost->address = memcpy(address,  mndppkt->address, ETH_ALEN);
+		mndphost->if_index = if_index;
 
 		if (mndppkt->identity)
 			mndphost->identity = strcpy(identity, mndppkt->identity);
@@ -122,6 +138,9 @@ int mndp_discover(int timeout)
 
 		if (mndppkt->hardware)
 			mndphost->hardware = strcpy(hardware, mndppkt->hardware);
+
+		if (mndppkt->ifname[0])
+			mndphost->ifname = strcpy(ifname, mndppkt->ifname);
 
 		/* Store IP addresses if present */
 		mndphost->has_ipv4 = mndppkt->has_ipv4;
@@ -161,13 +180,33 @@ err:
 	return -1;
 }
 
-struct mndphost * mndp_lookup(const unsigned char *address)
+static int mndp_ifname_match(const char *a, const char *b)
+{
+	/* An unknown interface name must not turn into a duplicate row */
+	if (!a || !a[0] || !b || !b[0])
+		return 1;
+
+	return !strcmp(a, b);
+}
+
+struct mndphost * mndp_lookup(const unsigned char *address, unsigned int if_index,
+                              const char *ifname)
 {
 	struct mndphost *host;
 
 	list_for_each_entry(host, &mndphosts, list)
-		if (!memcmp(host->address, address, ETH_ALEN))
-			return host;
+	{
+		if (memcmp(host->address, address, ETH_ALEN))
+			continue;
+
+		if (if_index && host->if_index && host->if_index != if_index)
+			continue;
+
+		if (!mndp_ifname_match(host->ifname, ifname))
+			continue;
+
+		return host;
+	}
 
 	return NULL;
 }
@@ -210,8 +249,8 @@ void mndp_list(int timeout, int batch_mode)
 				host->platform ? host->platform : "",
 				host->version ? host->version : "",
 				host->hardware ? host->hardware : "");
-			printf("'%d','','',",
-				host->uptime);
+			printf("'%d','','%s',",
+				host->uptime, host->ifname ? host->ifname : "");
 			/* Print IP addresses */
 			if (host->has_ipv4 && host->ipv4_addr) {
 				printf("'%s',", inet_ntoa(*host->ipv4_addr));

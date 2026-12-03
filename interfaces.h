@@ -49,7 +49,9 @@ static inline char * macstr(unsigned char *mac)
 
 struct net_interface {
 	char name[255];
+	unsigned int index;
 	struct in_addr ipv4_addr;
+	struct in_addr ipv4_mask;
 	struct in_addr ipv4_bcast;
 	unsigned char mac_addr[ETH_ALEN];
 
@@ -61,7 +63,18 @@ extern struct list_head ifaces;
 
 void net_enum_ifaces(void);
 
+struct net_interface * net_iface_by_index(unsigned int index);
+struct net_interface * net_iface_by_source(struct in_addr addr);
+
 int net_recv_packet(int fd, struct mt_mactelnet_hdr *h, struct sockaddr_in *s);
+
+/* Receive a datagram and report the interface index it arrived on.
+ * Returns the number of bytes received, or SOCKET_ERROR. */
+int net_recv_packet_pktinfo(SOCKET fd, unsigned char *buf, int len,
+                            struct sockaddr_in *from, unsigned int *ifindex);
+
+/* Enable IP_PKTINFO delivery on a UDP socket. */
+void net_enable_pktinfo(SOCKET fd);
 
 #define net_select(timeout, ...) \
 	_net_select(timeout, ##__VA_ARGS__, INVALID_SOCKET)

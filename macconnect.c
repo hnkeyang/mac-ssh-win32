@@ -47,13 +47,15 @@
 #define WM_CONNECTION_STATUS (WM_USER + 3)
 
 #define MAX_DEVICES 256
-#define COL_MAC 0
-#define COL_IP 1
-#define COL_IPV6_LOCAL 2
-#define COL_IDENTITY 3
-#define COL_VERSION 4
-#define COL_BOARD 5
-#define COL_UPTIME 6
+#define COL_LOCAL_IF 0
+#define COL_MAC 1
+#define COL_DEVICE_IF 2
+#define COL_IP 3
+#define COL_IPV6_LOCAL 4
+#define COL_IDENTITY 5
+#define COL_VERSION 6
+#define COL_BOARD 7
+#define COL_UPTIME 8
 
 /* Terminal window dimensions */
 #define TERM_WIDTH 80
@@ -66,7 +68,9 @@
 /* Device info structure */
 struct device_info {
 	unsigned char mac[ETH_ALEN];
+	unsigned int if_index;
 	char mac_str[18];
+	char ifname[MT_MNDP_MAX_STRING_LENGTH];
 	char ip_str[16];
 	char ipv6_local_str[INET6_ADDRSTRLEN];
 	char ipv6_global_str[INET6_ADDRSTRLEN];
@@ -140,7 +144,7 @@ static DWORD WINAPI DiscoverThreadProc(LPVOID lpParam);
 static void AddDeviceToList(struct mndphost *host);
 static void UpdateDeviceListView(void);
 static void OnDeviceSelected(int index);
-static void OnConnect(void);
+static void OnConnect(int item_index);
 static void FormatUptime(unsigned int uptime, char *buf, size_t buflen);
 static void CopySelectedCellToClipboard(void);
 static void CopySelectedRowToClipboard(void);
@@ -277,39 +281,49 @@ static void CreateMainControls(HWND hWnd)
 	LVCOLUMN lvc;
 	lvc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
 	
+	lvc.iSubItem = COL_LOCAL_IF;
+	lvc.pszText = "IfIdx";
+	lvc.cx = 50;
+	ListView_InsertColumn(hDeviceList, COL_LOCAL_IF, &lvc);
+	
 	lvc.iSubItem = COL_MAC;
 	lvc.pszText = "MAC Address";
-	lvc.cx = 125;
+	lvc.cx = 115;
 	ListView_InsertColumn(hDeviceList, COL_MAC, &lvc);
+	
+	lvc.iSubItem = COL_DEVICE_IF;
+	lvc.pszText = "IfName";
+	lvc.cx = 75;
+	ListView_InsertColumn(hDeviceList, COL_DEVICE_IF, &lvc);
 	
 	lvc.iSubItem = COL_IP;
 	lvc.pszText = "IP Address";
-	lvc.cx = 110;
+	lvc.cx = 105;
 	ListView_InsertColumn(hDeviceList, COL_IP, &lvc);
 	
 	lvc.iSubItem = COL_IPV6_LOCAL;
 	lvc.pszText = "IPv6";
-	lvc.cx = 209;
+	lvc.cx = 140;
 	ListView_InsertColumn(hDeviceList, COL_IPV6_LOCAL, &lvc);
 	
 	lvc.iSubItem = COL_IDENTITY;
 	lvc.pszText = "Identity";
-	lvc.cx = 130;
+	lvc.cx = 95;
 	ListView_InsertColumn(hDeviceList, COL_IDENTITY, &lvc);
 	
 	lvc.iSubItem = COL_VERSION;
 	lvc.pszText = "Version";
-	lvc.cx = 90;
+	lvc.cx = 70;
 	ListView_InsertColumn(hDeviceList, COL_VERSION, &lvc);
 	
 	lvc.iSubItem = COL_BOARD;
 	lvc.pszText = "Board";
-	lvc.cx = 90;
+	lvc.cx = 75;
 	ListView_InsertColumn(hDeviceList, COL_BOARD, &lvc);
 	
 	lvc.iSubItem = COL_UPTIME;
 	lvc.pszText = "Uptime";
-	lvc.cx = 100;
+	lvc.cx = 85;
 	ListView_InsertColumn(hDeviceList, COL_UPTIME, &lvc);
 	
 	/* Status bar */
@@ -362,6 +376,10 @@ static void AddDeviceToList(struct mndphost *host)
 	
 	struct device_info *dev = &devices[device_count];
 	memcpy(dev->mac, host->address, ETH_ALEN);
+	dev->if_index = host->if_index;
+	
+	strncpy(dev->ifname, host->ifname ? host->ifname : "", sizeof(dev->ifname) - 1);
+	dev->ifname[sizeof(dev->ifname) - 1] = '\0';
 	
 	snprintf(dev->mac_str, sizeof(dev->mac_str),
 		"%02X:%02X:%02X:%02X:%02X:%02X",
@@ -410,6 +428,7 @@ static void AddDeviceToList(struct mndphost *host)
 static void UpdateDeviceListView(void)
 {
 	char uptime_str[64];
+	char if_str[16];
 	
 	EnterCriticalSection(&device_cs);
 	
@@ -417,14 +436,23 @@ static void UpdateDeviceListView(void)
 	
 	for (int i = 0; i < device_count; i++) {
 		LVITEM lvi;
+		
+		if (devices[i].if_index)
+			snprintf(if_str, sizeof(if_str), "%u", devices[i].if_index);
+		else
+			if_str[0] = '\0';
+		
+		/* First column is the local interface index */
 		lvi.mask = LVIF_TEXT | LVIF_PARAM;
 		lvi.iItem = i;
-		lvi.iSubItem = 0;
-		lvi.pszText = devices[i].mac_str;
+		lvi.iSubItem = COL_LOCAL_IF;
+		lvi.pszText = if_str;
 		lvi.lParam = i;
 		
 		int item = ListView_InsertItem(hDeviceList, &lvi);
 		
+		ListView_SetItemText(hDeviceList, item, COL_MAC, devices[i].mac_str);
+		ListView_SetItemText(hDeviceList, item, COL_DEVICE_IF, devices[i].ifname);
 		ListView_SetItemText(hDeviceList, item, COL_IP, devices[i].ip_str);
 		ListView_SetItemText(hDeviceList, item, COL_IPV6_LOCAL, devices[i].ipv6_local_str);
 		ListView_SetItemText(hDeviceList, item, COL_IDENTITY, devices[i].identity);
@@ -536,12 +564,18 @@ static void CopySelectedRowToClipboard(void)
 	struct device_info *dev = &devices[selected];
 	char buffer[512];
 	char uptime_str[64];
+	char if_str[16];
+	
+	if (dev->if_index)
+		snprintf(if_str, sizeof(if_str), "%u", dev->if_index);
+	else
+		if_str[0] = '\0';
 	
 	FormatUptime(dev->uptime, uptime_str, sizeof(uptime_str));
 	
 	snprintf(buffer, sizeof(buffer),
-		"%s\t%s\t%s\t%s\t%s\t%s\t%s",
-		dev->mac_str, dev->ip_str, dev->ipv6_local_str,
+		"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
+		dev->mac_str, if_str, dev->ifname, dev->ip_str, dev->ipv6_local_str,
 		dev->identity, dev->version, dev->hardware, uptime_str);
 	
 	if (!OpenClipboard(hMainWnd))
@@ -1145,12 +1179,23 @@ static void OnStatusChanged(int status, const char *msg, void *userdata)
 }
 
 /* Handle connect */
-static void OnConnect(void)
+static void OnConnect(int item_index)
 {
 	char mac_str[64];
 	unsigned char mac[ETH_ALEN];
+	unsigned int if_index = 0;
 	
-	GetWindowText(hMacEdit, mac_str, sizeof(mac_str));
+	mac_str[0] = '\0';
+	
+	/* Prefer the row the user selected: it knows which interface the
+	 * device was discovered on. */
+	if (item_index >= 0 && item_index < device_count) {
+		strncpy(mac_str, devices[item_index].mac_str, sizeof(mac_str) - 1);
+		mac_str[sizeof(mac_str) - 1] = '\0';
+		if_index = devices[item_index].if_index;
+	} else {
+		GetWindowText(hMacEdit, mac_str, sizeof(mac_str));
+	}
 	
 	if (strlen(mac_str) == 0) {
 		MessageBox(hMainWnd, "Please select a device from the list.", "Error", MB_OK | MB_ICONWARNING);
@@ -1180,7 +1225,7 @@ static void OnConnect(void)
 	/* Connect */
 	SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connecting...");
 	
-	if (mactelnet_connect(&g_conn, mac, 5) < 0) {
+	if (mactelnet_connect(&g_conn, mac, 5, if_index) < 0) {
 		MessageBox(hMainWnd, "Failed to connect to device.\nPlease check the MAC address and try again.", 
 			"Connection Failed", MB_OK | MB_ICONERROR);
 		if (g_term.hWnd) {
@@ -1195,7 +1240,13 @@ static void OnConnect(void)
 	/* Start terminal thread */
 	CreateThread(NULL, 0, TerminalThreadProc, NULL, 0, NULL);
 	
-	SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connected");
+	if (if_index) {
+		char status[64];
+		snprintf(status, sizeof(status), "Connected (local if %u)", if_index);
+		SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)status);
+	} else {
+		SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connected");
+	}
 }
 
 /* Main window procedure */
@@ -1215,7 +1266,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 		switch (LOWORD(wParam)) {
 		case IDC_CONNECT_BTN:
 		case IDM_CONTEXT_CONNECT:
-			OnConnect();
+			OnConnect(ListView_GetNextItem(hDeviceList, -1, LVNI_SELECTED));
 			return 0;
 		
 		case IDC_REFRESH_BTN:
@@ -1237,7 +1288,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 				}
 			}
 			if (pnmv->hdr.code == NM_DBLCLK) {
-				OnConnect();
+				OnConnect(pnmv->iItem);
 			}
 			if (pnmv->hdr.code == NM_RCLICK) {
 				POINT pt;

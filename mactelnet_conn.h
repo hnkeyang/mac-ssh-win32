@@ -26,6 +26,7 @@ enum mactelnet_status {
 /* Connection structure */
 typedef struct {
 	unsigned char server_mac[ETH_ALEN];
+	unsigned int if_index;	/* interface the device was discovered on, 0 = auto */
 	int source_port;
 	int session_key;
 	int connected;
@@ -40,7 +41,8 @@ typedef void (*mactelnet_status_cb_t)(int status, const char *msg, void *userdat
 int parse_mac(const char *str, unsigned char *mac);
 void mactelnet_conn_init(mactelnet_conn_t *conn);
 void mactelnet_set_callbacks(mactelnet_data_cb_t data_cb, mactelnet_status_cb_t status_cb, void *userdata);
-int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac, int timeout);
+int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
+                      int timeout, unsigned int if_index);
 int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len);
 int mactelnet_run(mactelnet_conn_t *conn, int timeout_ms);
 void mactelnet_disconnect(mactelnet_conn_t *conn);
