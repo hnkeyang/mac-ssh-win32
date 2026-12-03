@@ -29,6 +29,9 @@ static unsigned int incounter = 0;
 static int keepalive_counter = 0;
 static int running = 0;
 
+/* Incremented for every connection attempt, see mactelnet_connect() */
+static unsigned int connect_seq = 0;
+
 /* Critical section protecting send_udp / outcounter from concurrent access */
 static CRITICAL_SECTION conn_cs;
 static BOOL conn_cs_initialized = FALSE;
@@ -190,6 +193,13 @@ static int handle_data(struct mt_mactelnet_hdr *pkt, int data_len, mactelnet_con
 /* Handle incoming packet */
 static int handle_packet(struct mt_mactelnet_hdr *pkt, int data_len, mactelnet_conn_t *conn)
 {
+	/* Only the device we are connected to may talk to this session. The
+	 * request is broadcast, so every MAC-Telnet device on the segment sees
+	 * it; without this check the first reply wins and the terminal can end
+	 * up attached to a different device than the one that was clicked. */
+	if (memcmp(pkt->srcaddr, conn->server_mac, ETH_ALEN) != 0)
+		return -1;
+	
 	/* We only care about packets with correct sessionkey */
 	if (pkt->seskey != conn->session_key)
 		return -1;
@@ -366,10 +376,13 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
 	keepalive_counter = 0;
 	running = 0;
 	
-	/* Generate random source port and session key */
-	srand((unsigned int)GetTickCount());
-	conn->source_port = 1024 + (rand() % 1024);
-	conn->session_key = rand() % 65535;
+	/* Generate a source port and session key that are unique per attempt.
+	 * Seeding rand() with GetTickCount() alone can repeat both values when
+	 * two connects happen within the same clock tick; the device would then
+	 * resolve the new session to the previous connection. */
+	srand((unsigned int)GetTickCount() ^ (++connect_seq * 2654435761u));
+	conn->source_port = 1024 + (rand() % 30000);
+	conn->session_key = rand() & 0xFFFF;
 	
 	/* Setup receive socket */
 	macrecv = setup_mac_socket(conn->source_port);
@@ -391,25 +404,39 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
 		return -1;
 	}
 	
-	/* Wait for first packet */
-	result = net_recv_packet(macrecv, &hdr, NULL);
-	if (result < 1) {
-		closesocket(macrecv);
-		macrecv = INVALID_SOCKET;
-		closesocket(macsend);
-		macsend = INVALID_SOCKET;
-		if (status_callback)
-			status_callback(MT_STATUS_ERROR, "Connection failed", callback_userdata);
-		return -1;
-	}
-	
-	/* Handle first packet */
-	if (handle_packet(&hdr, result, conn) < 0) {
-		closesocket(macrecv);
-		macrecv = INVALID_SOCKET;
-		closesocket(macsend);
-		macsend = INVALID_SOCKET;
-		return -1;
+	/* Wait for the first packet from the device we selected. Replies from
+	 * other devices are discarded and we keep waiting until the timeout
+	 * expires, so a stray broadcast answer cannot hijack the session. */
+	{
+		DWORD deadline = GetTickCount() + (DWORD)timeout * 1000;
+		int hresult = -1;
+
+		for (;;) {
+			int left = (int)(deadline - GetTickCount());
+
+			if (left <= 0 || !net_readable(macrecv, left))
+				break;
+
+			result = net_recv_packet(macrecv, &hdr, NULL);
+			if (result < 1)
+				continue;
+
+			if (memcmp(hdr.srcaddr, conn->server_mac, ETH_ALEN) != 0)
+				continue;
+
+			hresult = handle_packet(&hdr, result, conn);
+			break;
+		}
+
+		if (hresult < 0) {
+			closesocket(macrecv);
+			macrecv = INVALID_SOCKET;
+			closesocket(macsend);
+			macsend = INVALID_SOCKET;
+			if (status_callback)
+				status_callback(MT_STATUS_ERROR, "Connection failed", callback_userdata);
+			return -1;
+		}
 	}
 	
 	/* Send BEGINAUTH */

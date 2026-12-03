@@ -1133,6 +1133,10 @@ static DWORD WINAPI TerminalThreadProc(LPVOID lpParam)
 static BOOL CreateTerminalWindow(void)
 {
 	if (g_term.hWnd && IsWindow(g_term.hWnd)) {
+		/* Reuse the window but start from a blank screen so it cannot be
+		 * mistaken for the previously connected device. */
+		TerminalInit();
+		InvalidateRect(g_term.hWnd, NULL, TRUE);
 		SetForegroundWindow(g_term.hWnd);
 		return TRUE;
 	}
@@ -1207,6 +1211,32 @@ static void OnConnect(int item_index)
 		return;
 	}
 	
+	/* Tear down the previous session first: end it on the device, stop the
+	 * reader thread and discard output it already queued. Otherwise the new
+	 * connection inherits the old terminal and looks like the device we
+	 * connected to before. */
+	g_conn_ctx.connected = 0;
+	
+	if (g_term.hWnd && IsWindow(g_term.hWnd))
+		DestroyWindow(g_term.hWnd);
+	g_term.hWnd = NULL;
+	
+	if (g_term.hThread) {
+		WaitForSingleObject(g_term.hThread, 2000);
+		CloseHandle(g_term.hThread);
+		g_term.hThread = NULL;
+	}
+	
+	mactelnet_disconnect(&g_conn);
+	
+	{
+		MSG msg;
+		while (PeekMessage(&msg, hMainWnd, WM_TERMINAL_DATA, WM_TERMINAL_DATA, PM_REMOVE))
+			free((void *)msg.wParam);
+		while (PeekMessage(&msg, hMainWnd, WM_CONNECTION_STATUS, WM_CONNECTION_STATUS, PM_REMOVE))
+			free((void *)msg.lParam);
+	}
+	
 	/* Create terminal window */
 	if (!CreateTerminalWindow()) {
 		MessageBox(hMainWnd, "Failed to create terminal window.", "Error", MB_OK | MB_ICONERROR);
@@ -1238,7 +1268,7 @@ static void OnConnect(int item_index)
 	}
 	
 	/* Start terminal thread */
-	CreateThread(NULL, 0, TerminalThreadProc, NULL, 0, NULL);
+	g_term.hThread = CreateThread(NULL, 0, TerminalThreadProc, NULL, 0, NULL);
 	
 	if (if_index) {
 		char status[64];
