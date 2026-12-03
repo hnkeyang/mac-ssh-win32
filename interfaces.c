@@ -276,8 +276,29 @@ int _net_select(int timeout, ...)
 
 int net_readable(SOCKET sock, int timeout)
 {
-	if (timeout > 0)
-		net_select(timeout, sock);
+	fd_set rset;
+	struct timeval tv;
 
-	return FD_ISSET(sock, &selectset);
+	if (sock == INVALID_SOCKET)
+		return 0;
+
+	/* Use a local fd_set: the global selectset is shared with the
+	 * connection threads and racing on it can report a socket readable
+	 * that is not, which then blocks forever in recvfrom(). */
+	FD_ZERO(&rset);
+	FD_SET(sock, &rset);
+
+	if (timeout <= 0) {
+		/* Caller already waited (negative) or asked for a poll (zero) */
+		tv.tv_sec = 0;
+		tv.tv_usec = 0;
+	} else {
+		tv.tv_sec = timeout / 1000;
+		tv.tv_usec = (timeout % 1000) * 1000;
+	}
+
+	if (select(-1, &rset, NULL, NULL, &tv) == SOCKET_ERROR)
+		return 0;
+
+	return FD_ISSET(sock, &rset);
 }

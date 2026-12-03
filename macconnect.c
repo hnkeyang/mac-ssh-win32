@@ -1363,6 +1363,10 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 		return 0;
 	
 	case WM_MNDP_COMPLETE:
+		/* Clear the flag here as well: the worker sets it right after
+		 * posting, so a Refresh click that arrives in between would
+		 * otherwise be ignored. */
+		discovering = FALSE;
 		UpdateDeviceListView();
 		EnableWindow(hRefreshBtn, TRUE);
 		

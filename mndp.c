@@ -80,9 +80,20 @@ int mndp_discover(int timeout)
 		       (struct sockaddr *)&remote, sizeof(remote));
 	}
 
+	/* Collect replies for at most `timeout` seconds in total. The old code
+	 * used the timeout as an idle timer that restarted on every packet, so
+	 * on a segment with frequent MNDP announcements discovery never
+	 * finished and the UI stayed on "Discovering devices..." forever. */
+	DWORD deadline = GetTickCount() + (DWORD)timeout * 1000;
+
 	while (1)
 	{
-		rv = net_readable(sock, timeout * 1000);
+		int left = (int)(deadline - GetTickCount());
+
+		if (left <= 0)
+			break;
+
+		rv = net_readable(sock, left);
 
 		if (rv == SOCKET_ERROR)
 			goto err;
