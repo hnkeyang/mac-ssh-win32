@@ -153,15 +153,23 @@ int mndp_discover(int timeout)
 		if (mndppkt->ifname[0])
 			mndphost->ifname = strcpy(ifname, mndppkt->ifname);
 
-		/* Store IP addresses if present */
-		mndphost->has_ipv4 = mndppkt->has_ipv4;
+		/* Store IP addresses if present. Older mactelnetd builds do not
+		 * send the IPv4 attribute, but the reply still comes from the
+		 * device's address, so fall back to it: without an address the
+		 * session start has to be broadcast, and other devices on the
+		 * segment answer such a request too. */
+		mndphost->has_ipv4 = mndppkt->has_ipv4 || from.sin_addr.s_addr != 0;
 		mndphost->has_ipv6_local = mndppkt->has_ipv6_local;
 		mndphost->has_ipv6_global = mndppkt->has_ipv6_global;
 
-		if (mndppkt->has_ipv4) {
+		if (mndphost->has_ipv4) {
 			mndphost->ipv4_addr = malloc(sizeof(struct in_addr));
-			if (mndphost->ipv4_addr)
-				memcpy(mndphost->ipv4_addr, &mndppkt->ipv4_addr, sizeof(struct in_addr));
+			if (mndphost->ipv4_addr) {
+				if (mndppkt->has_ipv4)
+					memcpy(mndphost->ipv4_addr, &mndppkt->ipv4_addr, sizeof(struct in_addr));
+				else
+					memcpy(mndphost->ipv4_addr, &from.sin_addr, sizeof(struct in_addr));
+			}
 		}
 
 		if (mndppkt->has_ipv6_local) {
