@@ -1211,6 +1211,26 @@ static void OnConnect(int item_index)
 		return;
 	}
 	
+	/* Look up an IPv4 address for this device. When it is usable on the
+	 * selected interface, the session start is sent to it directly instead
+	 * of broadcasting it to every MAC-Telnet device on the segment. */
+	struct in_addr server_addr;
+	int i;
+	
+	server_addr.s_addr = 0;
+	for (i = 0; i < device_count; i++) {
+		unsigned long addr;
+		
+		if (memcmp(devices[i].mac, mac, ETH_ALEN) != 0 || !devices[i].ip_str[0])
+			continue;
+		
+		addr = inet_addr(devices[i].ip_str);
+		if (addr != INADDR_NONE) {
+			server_addr.s_addr = addr;
+			break;
+		}
+	}
+	
 	/* Tear down the previous session first: end it on the device, stop the
 	 * reader thread and discard output it already queued. Otherwise the new
 	 * connection inherits the old terminal and looks like the device we
@@ -1245,6 +1265,7 @@ static void OnConnect(int item_index)
 	
 	/* Initialize connection */
 	mactelnet_conn_init(&g_conn);
+	g_conn.server_ipv4 = server_addr;
 	g_conn_ctx.connected = 1;
 	g_conn_ctx.hTerminal = g_term.hWnd;
 	g_conn_ctx.conn = &g_conn;

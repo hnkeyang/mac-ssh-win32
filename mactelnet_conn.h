@@ -27,6 +27,7 @@ enum mactelnet_status {
 typedef struct {
 	unsigned char server_mac[ETH_ALEN];
 	unsigned int if_index;	/* interface the device was discovered on, 0 = auto */
+	struct in_addr server_ipv4;	/* optional unicast hint, 0 = broadcast */
 	int source_port;
 	int session_key;
 	int connected;

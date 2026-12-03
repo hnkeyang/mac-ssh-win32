@@ -92,11 +92,16 @@ void mactelnet_set_callbacks(mactelnet_data_cb_t data_cb, mactelnet_status_cb_t 
 
 /* Send a MAC-Telnet datagram.
  *
- * Use the limited broadcast address 255.255.255.255 instead of the subnet
- * broadcast: mactelnetd only accepts packets its IP stack considers local,
- * and a subnet broadcast of the client's NIC is not local when client and
- * device are on the same L2 segment but in different subnets. */
-static int send_broadcast(const unsigned char *data, int len)
+ * When the device's IPv4 address is known and lies on the same subnet as the
+ * outgoing interface, the request is sent as a unicast to that address. A
+ * limited broadcast reaches every MAC-Telnet device on the segment and older
+ * mactelnetd builds accept a request addressed to any MAC, so the first reply
+ * could belong to another device than the one selected. Devices without a
+ * usable IPv4 fall back to 255.255.255.255 (instead of the subnet broadcast:
+ * mactelnetd only accepts packets its IP stack considers local, and a subnet
+ * broadcast of the client's NIC is not local when client and device are on the
+ * same L2 segment but in different subnets). */
+static int send_to_server(const unsigned char *data, int len, mactelnet_conn_t *conn)
 {
 	struct sockaddr_in addr;
 	int result;
@@ -104,7 +109,13 @@ static int send_broadcast(const unsigned char *data, int len)
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(MT_MACTELNET_PORT);
-	addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+	if (outiface && outiface->ipv4_mask.s_addr && conn->server_ipv4.s_addr &&
+	    (conn->server_ipv4.s_addr & outiface->ipv4_mask.s_addr) ==
+	    (outiface->ipv4_addr.s_addr & outiface->ipv4_mask.s_addr))
+		addr.sin_addr = conn->server_ipv4;
+	else
+		addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
 
 	result = sendto(macsend, (char *)data, len, 0,
 		(struct sockaddr *)&addr, sizeof(addr));
@@ -129,7 +140,7 @@ static int send_udp(struct mt_packet *packet, int retransmit, mactelnet_conn_t *
 	/* Clear keepalive counter */
 	keepalive_counter = 0;
 	
-	sent_bytes = send_broadcast(packet->data, packet->size);
+	sent_bytes = send_to_server(packet->data, packet->size, conn);
 	
 	/* Retransmit logic */
 	if (retransmit) {
@@ -140,7 +151,7 @@ static int send_udp(struct mt_packet *packet, int retransmit, mactelnet_conn_t *
 				if (result > 0 && handle_packet(&hdr, result, conn) == MT_PTYPE_ACK)
 					return sent_bytes;
 			}
-			send_broadcast(packet->data, packet->size);
+			send_to_server(packet->data, packet->size, conn);
 		}
 		
 		if (status_callback)
@@ -181,6 +192,18 @@ static int handle_data(struct mt_mactelnet_hdr *pkt, int data_len, mactelnet_con
 		else if (cpkt.cptype == MT_CPTYPE_END_AUTH) {
 			if (status_callback)
 				status_callback(MT_STATUS_CONNECTED, "Connected", callback_userdata);
+		}
+		else if (cpkt.cptype == MT_CPTYPE_ENCRYPTIONKEY) {
+			/* The device asks for MD5 challenge-response authentication
+			 * (MikroTik, or an OpenWrt/mactelnetd with a password). This
+			 * client only logs in to devices without a password; report
+			 * it instead of leaving the terminal waiting forever. */
+			if (status_callback)
+				status_callback(MT_STATUS_ERROR,
+					"Device requires password authentication, which is not supported",
+					callback_userdata);
+			disconnect(conn);
+			return -1;
 		}
 		
 		/* Parse next control packet */
@@ -482,7 +505,7 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 	keepalive_counter = 0;
 	
 	/* Initial send */
-	send_broadcast(pkt.data, pkt.size);
+	send_to_server(pkt.data, pkt.size, conn);
 	
 	/* Retransmit loop using a LOCAL fd_set to avoid the global selectset race.
 	 * conn_cs is held, so the background thread is blocked: we are the sole
@@ -507,7 +530,7 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 			}
 		} else {
 			/* Timeout — retransmit */
-			send_broadcast(pkt.data, pkt.size);
+			send_to_server(pkt.data, pkt.size, conn);
 			keepalive_counter = 0;
 		}
 	}
