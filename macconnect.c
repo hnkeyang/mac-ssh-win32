@@ -37,6 +37,9 @@
 
 #define IDM_CONTEXT_COPY 4001
 #define IDM_CONTEXT_CONNECT 4002
+#define IDM_TERM_COPY 4101
+#define IDM_TERM_PASTE 4102
+#define IDM_TERM_SELECTALL 4103
 
 #define IDC_MAC_ADDRESS 101
 #define IDC_CONNECT_BTN 106
@@ -123,6 +126,17 @@ struct terminal {
 	int hist_count;
 	unsigned long long hist_total;
 	int scroll_offset;
+	/* Selection state (logical line/column coordinates) */
+	BOOL sel_active;
+	BOOL sel_dragging;
+	long long sel_anchor_line;
+	int sel_anchor_col;
+	long long sel_focus_line;
+	int sel_focus_col;
+	int sel_click_count;
+	DWORD sel_last_click_time;
+	long long sel_last_click_line;
+	int sel_last_click_col;
 	/* Window title fragments from OSC 0/2 */
 	char title[256];
 	int title_len;
@@ -642,9 +656,35 @@ static void terminal_blank_cell(VTermScreenCell *cell)
 	cell->bg.type = VTERM_COLOR_DEFAULT_BG;
 }
 
+static void terminal_reset_selection_state(void)
+{
+	g_term.sel_active = FALSE;
+	g_term.sel_dragging = FALSE;
+	g_term.sel_anchor_line = 0;
+	g_term.sel_anchor_col = 0;
+	g_term.sel_focus_line = 0;
+	g_term.sel_focus_col = 0;
+	g_term.sel_click_count = 0;
+	g_term.sel_last_click_time = 0;
+	g_term.sel_last_click_line = 0;
+	g_term.sel_last_click_col = 0;
+}
+
+static void terminal_clear_selection(void)
+{
+	BOOL had = g_term.sel_active || g_term.sel_dragging;
+
+	g_term.sel_active = FALSE;
+	g_term.sel_dragging = FALSE;
+	if (had && g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+}
+
 static void terminal_clear_history(void)
 {
 	int i;
+
+	terminal_reset_selection_state();
 	for (i = 0; i < SCROLLBACK_LINES; i++) {
 		free(g_term.hist_lines[i].cells);
 		g_term.hist_lines[i].cells = NULL;
@@ -728,6 +768,7 @@ static int terminal_history_pop(int cols, VTermScreenCell *cells)
 		g_term.hist_total--;
 	if (g_term.scroll_offset > 0)
 		g_term.scroll_offset--;
+	terminal_reset_selection_state();
 
 	return 1;
 }
@@ -775,6 +816,110 @@ static void terminal_get_paint_cell(int row, int col, VTermScreenCell *cell)
 		return;
 
 	terminal_blank_cell(cell);
+}
+
+static long long terminal_view_line(int view_row)
+{
+	return (long long)g_term.hist_total + (long long)view_row -
+	       (long long)g_term.scroll_offset;
+}
+
+static int terminal_line_cols(long long line)
+{
+	if (line < (long long)g_term.hist_total) {
+		long long oldest = (long long)g_term.hist_total - (long long)g_term.hist_count;
+
+		if (line >= oldest) {
+			long long diff = (long long)g_term.hist_total - line;
+			int slot = (int)((g_term.hist_head - diff) % SCROLLBACK_LINES);
+
+			if (slot < 0)
+				slot += SCROLLBACK_LINES;
+			if (g_term.hist_lines[slot].cells)
+				return g_term.hist_lines[slot].cols;
+		}
+		return 0;
+	}
+	{
+		long long live = line - (long long)g_term.hist_total;
+
+		if (live >= 0 && live < g_term.rows)
+			return g_term.cols;
+	}
+	return 0;
+}
+
+static void terminal_get_cell_by_line(long long line, int col, VTermScreenCell *cell)
+{
+	if (line < (long long)g_term.hist_total) {
+		long long oldest = (long long)g_term.hist_total - (long long)g_term.hist_count;
+
+		if (line >= oldest) {
+			long long diff = (long long)g_term.hist_total - line;
+			int slot = (int)((g_term.hist_head - diff) % SCROLLBACK_LINES);
+
+			if (slot < 0)
+				slot += SCROLLBACK_LINES;
+			if (g_term.hist_lines[slot].cells && col >= 0 &&
+			    col < g_term.hist_lines[slot].cols) {
+				*cell = g_term.hist_lines[slot].cells[col];
+				return;
+			}
+		}
+		terminal_blank_cell(cell);
+		return;
+	}
+	{
+		int live_row = (int)(line - (long long)g_term.hist_total);
+
+		if (live_row >= 0 && live_row < g_term.rows && g_term.screen &&
+		    col >= 0 && col < g_term.cols &&
+		    vterm_screen_get_cell(g_term.screen, (VTermPos){ live_row, col }, cell))
+			return;
+	}
+	terminal_blank_cell(cell);
+}
+
+static BOOL terminal_selection_bounds(long long *sline, int *scol,
+                                      long long *eline, int *ecol)
+{
+	if (!g_term.sel_active)
+		return FALSE;
+
+	if (g_term.sel_anchor_line < g_term.sel_focus_line ||
+	    (g_term.sel_anchor_line == g_term.sel_focus_line &&
+	     g_term.sel_anchor_col <= g_term.sel_focus_col)) {
+		*sline = g_term.sel_anchor_line;
+		*scol = g_term.sel_anchor_col;
+		*eline = g_term.sel_focus_line;
+		*ecol = g_term.sel_focus_col;
+	} else {
+		*sline = g_term.sel_focus_line;
+		*scol = g_term.sel_focus_col;
+		*eline = g_term.sel_anchor_line;
+		*ecol = g_term.sel_anchor_col;
+	}
+	return TRUE;
+}
+
+static BOOL terminal_cell_selected(int view_row, int col)
+{
+	long long line, sline, eline;
+	int scol, ecol;
+
+	if (!terminal_selection_bounds(&sline, &scol, &eline, &ecol))
+		return FALSE;
+
+	line = terminal_view_line(view_row);
+	if (line < sline || line > eline)
+		return FALSE;
+	if (sline == eline)
+		return col >= scol && col <= ecol;
+	if (line == sline)
+		return col >= scol;
+	if (line == eline)
+		return col <= ecol;
+	return TRUE;
 }
 
 static COLORREF terminal_resolve_color(VTermColor col, BOOL is_bg)
@@ -948,6 +1093,7 @@ static int terminal_cb_settermprop(VTermProp prop, VTermValue *val, void *user)
 	case VTERM_PROP_ALTSCREEN:
 		g_term.altscreen = val->boolean ? TRUE : FALSE;
 		g_term.scroll_offset = 0;
+		terminal_reset_selection_state();
 		if (g_term.hWnd)
 			InvalidateRect(g_term.hWnd, NULL, FALSE);
 		break;
@@ -1033,6 +1179,8 @@ static int terminal_cb_sb_clear(void *user)
 {
 	(void)user;
 	terminal_clear_history();
+	if (g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
 	return 1;
 }
 
@@ -1084,6 +1232,7 @@ static void TerminalFlushOutput(void)
 
 static void TerminalResetScrollOnInput(void)
 {
+	terminal_clear_selection();
 	if (g_term.scroll_offset > 0) {
 		g_term.scroll_offset = 0;
 		if (g_term.hWnd)
@@ -1349,6 +1498,11 @@ static void TerminalPaint(HWND hWnd)
 				fg = bg;
 				bg = tmp;
 			}
+			if (terminal_cell_selected(row, col)) {
+				COLORREF tmp = fg;
+				fg = bg;
+				bg = tmp;
+			}
 			if (cell.attrs.conceal)
 				fg = bg;
 
@@ -1572,6 +1726,326 @@ static void TerminalPasteClipboard(void)
 	CloseClipboard();
 }
 
+static BOOL terminal_wbuf_reserve(wchar_t **buf, size_t *len, size_t *cap, size_t need)
+{
+	if (*len + need > *cap) {
+		size_t ncap = *cap ? *cap : 256;
+		wchar_t *nb;
+
+		while (ncap < *len + need)
+			ncap *= 2;
+		nb = (wchar_t *)realloc(*buf, ncap * sizeof(wchar_t));
+		if (!nb)
+			return FALSE;
+		*buf = nb;
+		*cap = ncap;
+	}
+	return TRUE;
+}
+
+static BOOL terminal_wbuf_add(wchar_t **buf, size_t *len, size_t *cap, wchar_t wc)
+{
+	if (!terminal_wbuf_reserve(buf, len, cap, 1))
+		return FALSE;
+	(*buf)[(*len)++] = wc;
+	return TRUE;
+}
+
+static BOOL terminal_wbuf_add_cell(wchar_t **buf, size_t *len, size_t *cap,
+                                   const VTermScreenCell *cell)
+{
+	int i;
+
+	if (cell->chars[0] == 0)
+		return terminal_wbuf_add(buf, len, cap, L' ');
+
+	for (i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
+		uint32_t cp = cell->chars[i];
+
+		if (cp == 0 || cp == (uint32_t)-1)
+			break;
+		if (cp < 0x20 || cp == 0x7f)
+			cp = ' ';
+		if (cp <= 0xffff) {
+			if (!terminal_wbuf_add(buf, len, cap, (wchar_t)cp))
+				return FALSE;
+		} else if (cp <= 0x10ffff) {
+			cp -= 0x10000;
+			if (!terminal_wbuf_add(buf, len, cap, (wchar_t)(0xd800 + (cp >> 10))) ||
+			    !terminal_wbuf_add(buf, len, cap, (wchar_t)(0xdc00 + (cp & 0x3ff))))
+				return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static BOOL TerminalCopySelection(void)
+{
+	long long sline, eline, line;
+	int scol, ecol;
+	wchar_t *buf = NULL;
+	size_t len = 0, cap = 0;
+	HGLOBAL hMem;
+	BOOL ok = TRUE;
+
+	if (!g_term.hWnd || !terminal_selection_bounds(&sline, &scol, &eline, &ecol))
+		return FALSE;
+
+	for (line = sline; line <= eline && ok; line++) {
+		int cols = terminal_line_cols(line);
+		int first = (line == sline) ? scol : 0;
+		int last = (line == eline) ? ecol : (cols > 0 ? cols - 1 : -1);
+		size_t line_start = len;
+		int col;
+
+		if (first < 0)
+			first = 0;
+		if (cols > 0 && last >= cols)
+			last = cols - 1;
+
+		for (col = first; col <= last; ) {
+			VTermScreenCell cell;
+			int width;
+
+			terminal_get_cell_by_line(line, col, &cell);
+			if (cell.chars[0] == (uint32_t)-1) {
+				col++;
+				continue;
+			}
+			width = cell.width >= 1 ? cell.width : 1;
+			if (!terminal_wbuf_add_cell(&buf, &len, &cap, &cell)) {
+				ok = FALSE;
+				break;
+			}
+			col += width;
+		}
+
+		while (len > line_start && buf[len - 1] == L' ')
+			len--;
+
+		if (ok && line < eline) {
+			if (!terminal_wbuf_add(&buf, &len, &cap, L'\r') ||
+			    !terminal_wbuf_add(&buf, &len, &cap, L'\n')) {
+				ok = FALSE;
+				break;
+			}
+		}
+	}
+
+	if (ok && !terminal_wbuf_reserve(&buf, &len, &cap, 1))
+		ok = FALSE;
+	if (!ok) {
+		free(buf);
+		return FALSE;
+	}
+	buf[len] = L'\0';
+
+	if (!OpenClipboard(g_term.hWnd)) {
+		free(buf);
+		return FALSE;
+	}
+
+	EmptyClipboard();
+	hMem = GlobalAlloc(GMEM_MOVEABLE, (len + 1) * sizeof(wchar_t));
+	if (!hMem) {
+		CloseClipboard();
+		free(buf);
+		return FALSE;
+	}
+	{
+		wchar_t *dst = (wchar_t *)GlobalLock(hMem);
+
+		if (!dst) {
+			GlobalFree(hMem);
+			CloseClipboard();
+			free(buf);
+			return FALSE;
+		}
+		memcpy(dst, buf, (len + 1) * sizeof(wchar_t));
+		GlobalUnlock(hMem);
+		if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+			GlobalFree(hMem);
+			CloseClipboard();
+			free(buf);
+			return FALSE;
+		}
+	}
+
+	CloseClipboard();
+	free(buf);
+	return TRUE;
+}
+
+static int terminal_normalize_view_col(int view_row, int col)
+{
+	VTermScreenCell cell;
+	int cols = g_term.cols > 0 ? g_term.cols : 1;
+
+	if (col < 0)
+		col = 0;
+	if (col >= cols)
+		col = cols - 1;
+
+	terminal_get_paint_cell(view_row, col, &cell);
+	while (col > 0 && cell.chars[0] == (uint32_t)-1) {
+		col--;
+		terminal_get_paint_cell(view_row, col, &cell);
+	}
+	return col;
+}
+
+static BOOL terminal_cell_is_blank(long long line, int col)
+{
+	VTermScreenCell cell;
+
+	terminal_get_cell_by_line(line, col, &cell);
+	return cell.chars[0] == 0 ||
+	       (cell.chars[0] == ' ' && cell.chars[1] == 0);
+}
+
+static void terminal_select_word_at(int view_row, int col)
+{
+	long long line = terminal_view_line(view_row);
+	int cols = terminal_line_cols(line);
+	int start, end;
+	VTermScreenCell cell;
+
+	if (cols <= 0) {
+		terminal_clear_selection();
+		return;
+	}
+	if (col < 0)
+		col = 0;
+	if (col >= cols)
+		col = cols - 1;
+	col = terminal_normalize_view_col(view_row, col);
+
+	if (terminal_cell_is_blank(line, col)) {
+		terminal_clear_selection();
+		return;
+	}
+
+	start = col;
+	while (start > 0) {
+		VTermScreenCell probe;
+		int w;
+
+		terminal_get_cell_by_line(line, start - 1, &probe);
+		if (probe.chars[0] == (uint32_t)-1) {
+			start--;
+			continue;
+		}
+		if (probe.chars[0] == 0 ||
+		    (probe.chars[0] == ' ' && probe.chars[1] == 0))
+			break;
+		w = probe.width >= 1 ? probe.width : 1;
+		start -= w;
+		if (start < 0)
+			start = 0;
+	}
+
+	terminal_get_cell_by_line(line, col, &cell);
+	end = col + (cell.width >= 1 ? cell.width : 1) - 1;
+	if (end >= cols)
+		end = cols - 1;
+	while (end + 1 < cols) {
+		VTermScreenCell probe;
+		int w;
+
+		terminal_get_cell_by_line(line, end + 1, &probe);
+		if (probe.chars[0] == (uint32_t)-1) {
+			end++;
+			continue;
+		}
+		if (probe.chars[0] == 0 ||
+		    (probe.chars[0] == ' ' && probe.chars[1] == 0))
+			break;
+		w = probe.width >= 1 ? probe.width : 1;
+		end += w;
+		if (end >= cols)
+			end = cols - 1;
+	}
+
+	g_term.sel_anchor_line = line;
+	g_term.sel_anchor_col = start;
+	g_term.sel_focus_line = line;
+	g_term.sel_focus_col = end;
+	g_term.sel_active = TRUE;
+	g_term.sel_dragging = FALSE;
+	if (g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+}
+
+static void terminal_select_line_at(int view_row)
+{
+	long long line = terminal_view_line(view_row);
+	int cols = terminal_line_cols(line);
+	int end;
+
+	if (cols <= 0)
+		cols = g_term.cols;
+	end = cols > 0 ? cols - 1 : 0;
+
+	g_term.sel_anchor_line = line;
+	g_term.sel_anchor_col = 0;
+	g_term.sel_focus_line = line;
+	g_term.sel_focus_col = end;
+	g_term.sel_active = TRUE;
+	g_term.sel_dragging = FALSE;
+	if (g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+}
+
+static void terminal_select_all(void)
+{
+	long long start = (long long)g_term.hist_total - (long long)g_term.hist_count;
+	long long end = (long long)g_term.hist_total +
+	                (g_term.rows > 0 ? g_term.rows - 1 : 0);
+
+	g_term.sel_anchor_line = start;
+	g_term.sel_anchor_col = 0;
+	g_term.sel_focus_line = end;
+	g_term.sel_focus_col = g_term.cols > 0 ? g_term.cols - 1 : 0;
+	g_term.sel_active = TRUE;
+	g_term.sel_dragging = FALSE;
+	if (g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+}
+
+static void TerminalShowContextMenu(HWND hWnd, POINT screen_pt)
+{
+	HMENU hMenu = CreatePopupMenu();
+	int cmd;
+
+	if (!hMenu)
+		return;
+
+	AppendMenuA(hMenu, MF_STRING | (g_term.sel_active ? MF_ENABLED : MF_GRAYED),
+	            IDM_TERM_COPY, "Copy\tCtrl+Shift+C");
+	AppendMenuA(hMenu, MF_STRING, IDM_TERM_PASTE, "Paste\tShift+Insert");
+	AppendMenuA(hMenu, MF_STRING, IDM_TERM_SELECTALL, "Select All\tCtrl+Shift+A");
+
+	SetForegroundWindow(hWnd);
+	cmd = TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_TOPALIGN,
+	                     screen_pt.x, screen_pt.y, 0, hWnd, NULL);
+	DestroyMenu(hMenu);
+	PostMessage(hWnd, WM_NULL, 0, 0);
+
+	switch (cmd) {
+	case IDM_TERM_COPY:
+		TerminalCopySelection();
+		break;
+	case IDM_TERM_PASTE:
+		TerminalPasteClipboard();
+		break;
+	case IDM_TERM_SELECTALL:
+		terminal_select_all();
+		break;
+	default:
+		break;
+	}
+}
+
 static BOOL TerminalHandleSpecialKey(UINT vk, LPARAM lParam)
 {
 	VTermKey key = VTERM_KEY_NONE;
@@ -1583,6 +2057,19 @@ static BOOL TerminalHandleSpecialKey(UINT vk, LPARAM lParam)
 	if (!g_term.vt)
 		return FALSE;
 
+	if ((ctrl && shift && vk == 'C') || (ctrl && vk == VK_INSERT)) {
+		/* Auto-repeat must not copy repeatedly. */
+		if (!(lParam & (1 << 30)))
+			TerminalCopySelection();
+		g_term.suppress_char = TRUE;
+		return TRUE;
+	}
+	if (ctrl && shift && vk == 'A') {
+		if (!(lParam & (1 << 30)))
+			terminal_select_all();
+		g_term.suppress_char = TRUE;
+		return TRUE;
+	}
 	if (ctrl && shift && vk == 'V') {
 		/* Auto-repeat must not paste the clipboard repeatedly. */
 		if (!(lParam & (1 << 30)))
@@ -1744,6 +2231,7 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 				g_term.cols = cols;
 				g_term.rows = rows;
 				g_term.scroll_offset = 0;
+				terminal_reset_selection_state();
 				vterm_set_size(g_term.vt, rows, cols);
 				vterm_screen_flush_damage(g_term.screen);
 				InvalidateRect(hWnd, NULL, FALSE);
@@ -1811,35 +2299,143 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 		return 0;
 
 	case WM_LBUTTONDOWN:
+		SetFocus(hWnd);
+		if (g_term.mouse_mode && !(wParam & MK_SHIFT)) {
+			SetCapture(hWnd);
+			TerminalMouseButton(1, TRUE);
+			return 0;
+		}
+		{
+			int row, col;
+			long long line;
+			DWORD now = GetTickCount();
+
+			TerminalMouseCell(lParam, &row, &col);
+			col = terminal_normalize_view_col(row, col);
+			line = terminal_view_line(row);
+
+			if (line == g_term.sel_last_click_line &&
+			    col == g_term.sel_last_click_col &&
+			    (DWORD)(now - g_term.sel_last_click_time) <= GetDoubleClickTime()) {
+				g_term.sel_click_count++;
+				if (g_term.sel_click_count > 3)
+					g_term.sel_click_count = 1;
+			} else {
+				g_term.sel_click_count = 1;
+			}
+			g_term.sel_last_click_time = now;
+			g_term.sel_last_click_line = line;
+			g_term.sel_last_click_col = col;
+
+			if (g_term.sel_click_count == 2) {
+				terminal_select_word_at(row, col);
+			} else if (g_term.sel_click_count == 3) {
+				terminal_select_line_at(row);
+			} else {
+				BOOL had = g_term.sel_active || g_term.sel_dragging;
+
+				g_term.sel_active = FALSE;
+				g_term.sel_anchor_line = line;
+				g_term.sel_anchor_col = col;
+				g_term.sel_focus_line = line;
+				g_term.sel_focus_col = col;
+				g_term.sel_dragging = TRUE;
+				SetCapture(hWnd);
+				if (had)
+					InvalidateRect(hWnd, NULL, FALSE);
+			}
+		}
+		return 0;
+
 	case WM_RBUTTONDOWN:
+		SetFocus(hWnd);
+		if (g_term.mouse_mode && !(wParam & MK_SHIFT)) {
+			SetCapture(hWnd);
+			TerminalMouseButton(3, TRUE);
+		}
+		return 0;
+
 	case WM_MBUTTONDOWN:
 		SetFocus(hWnd);
 		if (g_term.mouse_mode) {
-			int button = (message == WM_LBUTTONDOWN) ? 1 : (message == WM_MBUTTONDOWN) ? 2 : 3;
 			SetCapture(hWnd);
-			TerminalMouseButton(button, TRUE);
-		} else {
-			TerminalResetScrollOnInput();
+			TerminalMouseButton(2, TRUE);
 		}
 		return 0;
 
 	case WM_LBUTTONUP:
-	case WM_RBUTTONUP:
-	case WM_MBUTTONUP:
-		if (g_term.mouse_mode) {
-			int button = (message == WM_LBUTTONUP) ? 1 : (message == WM_MBUTTONUP) ? 2 : 3;
-			TerminalMouseButton(button, FALSE);
+		if (g_term.sel_dragging) {
+			g_term.sel_dragging = FALSE;
+			if (GetCapture() == hWnd)
+				ReleaseCapture();
+			return 0;
 		}
+		if (g_term.mouse_mode)
+			TerminalMouseButton(1, FALSE);
+		if (GetCapture() == hWnd)
+			ReleaseCapture();
+		return 0;
+
+	case WM_RBUTTONUP:
+		if (g_term.mouse_mode && GetCapture() == hWnd) {
+			TerminalMouseButton(3, FALSE);
+			ReleaseCapture();
+			return 0;
+		}
+		if (GetCapture() == hWnd)
+			ReleaseCapture();
+		{
+			POINT pt;
+
+			pt.x = GET_X_LPARAM(lParam);
+			pt.y = GET_Y_LPARAM(lParam);
+			ClientToScreen(hWnd, &pt);
+			TerminalShowContextMenu(hWnd, pt);
+		}
+		return 0;
+
+	case WM_MBUTTONUP:
+		if (g_term.mouse_mode)
+			TerminalMouseButton(2, FALSE);
 		if (GetCapture() == hWnd)
 			ReleaseCapture();
 		return 0;
 
 	case WM_MOUSEMOVE:
-		if (g_term.vt && g_term.mouse_mode) {
+		if (g_term.sel_dragging) {
+			int row, col;
+			long long line;
+
+			TerminalMouseCell(lParam, &row, &col);
+			col = terminal_normalize_view_col(row, col);
+			line = terminal_view_line(row);
+			if (line != g_term.sel_focus_line || col != g_term.sel_focus_col) {
+				g_term.sel_focus_line = line;
+				g_term.sel_focus_col = col;
+				g_term.sel_active = (g_term.sel_anchor_line != line ||
+				                     g_term.sel_anchor_col != col);
+				InvalidateRect(hWnd, NULL, FALSE);
+			}
+			return 0;
+		}
+		if (g_term.vt && g_term.mouse_mode && !(wParam & MK_SHIFT)) {
 			int row, col;
 			TerminalMouseCell(lParam, &row, &col);
 			vterm_mouse_move(g_term.vt, row, col, terminal_current_mods());
 			TerminalFlushOutput();
+		}
+		return 0;
+
+	case WM_CONTEXTMENU:
+		if ((INT_PTR)lParam == -1 &&
+		    !(g_term.mouse_mode && !(GetKeyState(VK_SHIFT) & 0x8000))) {
+			RECT rc;
+			POINT pt;
+
+			GetWindowRect(hWnd, &rc);
+			pt.x = rc.left + 20;
+			pt.y = rc.top + 20;
+			TerminalShowContextMenu(hWnd, pt);
 		}
 		return 0;
 
@@ -1850,7 +2446,7 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 			if (!g_term.vt)
 				return 0;
 
-			if (g_term.mouse_mode) {
+			if (g_term.mouse_mode && !(LOWORD(wParam) & MK_SHIFT)) {
 				POINT pt;
 				int row, col;
 				int button = delta > 0 ? 4 : 5;
