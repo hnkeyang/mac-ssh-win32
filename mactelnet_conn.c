@@ -374,7 +374,7 @@ static int setup_mac_socket(int port)
 
 /* Connect to server */
 int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
-                      int timeout, unsigned int if_index)
+                      int timeout, unsigned int if_index, int cols, int rows)
 {
 	struct mt_packet data;
 	struct mt_mactelnet_hdr hdr = { };
@@ -462,18 +462,27 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
 		}
 	}
 	
-	/* Send BEGINAUTH */
+	/* Send terminal info before BEGINAUTH so the server has the terminal
+	 * type and geometry when it spawns the session (same order as the
+	 * command-line MAC-SSH client). */
+	if (cols < 1) cols = 80;
+	if (cols > 65535) cols = 65535;
+	if (rows < 1) rows = 25;
+	if (rows > 65535) rows = 65535;
+
 	init_packet(&data, MT_PTYPE_DATA, outiface->mac_addr, conn->server_mac,
 		conn->session_key, 0);
-	outcounter += add_control_packet(&data, MT_CPTYPE_BEGINAUTH, NULL, 0);
-	
-	/* Send terminal info */
-	const char *termtype = "xterm";
-	uint16_t width = 80, height = 25;
+
+	const char *termtype = "xterm-256color";
+	/* The protocol encodes window dimensions as little-endian 16-bit values. */
+	uint8_t width_bytes[2] = { (uint8_t)(cols & 0xFF), (uint8_t)((cols >> 8) & 0xFF) };
+	uint8_t height_bytes[2] = { (uint8_t)(rows & 0xFF), (uint8_t)((rows >> 8) & 0xFF) };
+
 	outcounter += add_control_packet(&data, MT_CPTYPE_TERM_TYPE, (void *)termtype, strlen(termtype));
-	outcounter += add_control_packet(&data, MT_CPTYPE_TERM_WIDTH, &width, 2);
-	outcounter += add_control_packet(&data, MT_CPTYPE_TERM_HEIGHT, &height, 2);
-	
+	outcounter += add_control_packet(&data, MT_CPTYPE_TERM_WIDTH, width_bytes, 2);
+	outcounter += add_control_packet(&data, MT_CPTYPE_TERM_HEIGHT, height_bytes, 2);
+	outcounter += add_control_packet(&data, MT_CPTYPE_BEGINAUTH, NULL, 0);
+
 	send_udp(&data, 0, conn);
 	
 	conn->connected = 1;
@@ -485,28 +494,15 @@ int mactelnet_connect(mactelnet_conn_t *conn, const unsigned char *server_mac,
 	return 0;
 }
 
-/* Send data to server */
-int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
+/* Send a prepared packet and wait for its ACK. Caller holds conn_cs. */
+static int send_packet_wait_ack(mactelnet_conn_t *conn, struct mt_packet *pkt)
 {
-	struct mt_packet pkt;
 	struct mt_mactelnet_hdr hdr = { };
 	int i;
-	
-	if (!conn->connected)
-		return -1;
-	
-	EnterCriticalSection(&conn_cs);
-	
-	/* Build the DATA packet */
-	init_packet(&pkt, MT_PTYPE_DATA, outiface->mac_addr, conn->server_mac,
-		conn->session_key, outcounter);
-	add_control_packet(&pkt, MT_CPTYPE_PLAINDATA, (void *)data, len);
-	outcounter += len;
+
 	keepalive_counter = 0;
-	
-	/* Initial send */
-	send_to_server(pkt.data, pkt.size, conn);
-	
+	send_to_server(pkt->data, pkt->size, conn);
+
 	/* Retransmit loop using a LOCAL fd_set to avoid the global selectset race.
 	 * conn_cs is held, so the background thread is blocked: we are the sole
 	 * reader of macrecv here, guaranteeing we catch our own ACK. */
@@ -514,12 +510,12 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 		fd_set rset;
 		struct timeval tv;
 		int result;
-		
+
 		FD_ZERO(&rset);
 		FD_SET(macrecv, &rset);
 		tv.tv_sec  = retransmit_intervals[i] / 1000;
 		tv.tv_usec = (retransmit_intervals[i] % 1000) * 1000;
-		
+
 		if (select(-1, &rset, NULL, NULL, &tv) > 0 && FD_ISSET(macrecv, &rset)) {
 			result = net_recv_packet(macrecv, &hdr, NULL);
 			if (result > 0) {
@@ -530,13 +526,86 @@ int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
 			}
 		} else {
 			/* Timeout — retransmit */
-			send_to_server(pkt.data, pkt.size, conn);
+			send_to_server(pkt->data, pkt->size, conn);
 			keepalive_counter = 0;
 		}
 	}
-	
+
+	return (int)pkt->size;
+}
+
+/* Send data to server */
+int mactelnet_send(mactelnet_conn_t *conn, const unsigned char *data, int len)
+{
+	struct mt_packet pkt;
+	int total = 0;
+
+	if (!conn->connected || !data)
+		return -1;
+	if (len <= 0)
+		return 0;
+
+	EnterCriticalSection(&conn_cs);
+
+	while (len > 0) {
+		int chunk = len;
+		if (chunk > MT_PACKET_LEN - MT_HEADER_LEN)
+			chunk = MT_PACKET_LEN - MT_HEADER_LEN;
+
+		init_packet(&pkt, MT_PTYPE_DATA, outiface->mac_addr, conn->server_mac,
+			conn->session_key, outcounter);
+		add_control_packet(&pkt, MT_CPTYPE_PLAINDATA, (void *)data, chunk);
+		outcounter += chunk;
+
+		send_packet_wait_ack(conn, &pkt);
+
+		total += chunk;
+		data += chunk;
+		len -= chunk;
+	}
+
 	LeaveCriticalSection(&conn_cs);
-	return (int)pkt.size;
+	return total;
+}
+
+/* Inform the server that the terminal window was resized. */
+int mactelnet_send_resize(mactelnet_conn_t *conn, int cols, int rows)
+{
+	struct mt_packet pkt;
+	uint8_t width_bytes[2];
+	uint8_t height_bytes[2];
+	int plen;
+	int plen2;
+
+	if (!conn->connected)
+		return -1;
+
+	if (cols < 1) cols = 1;
+	if (cols > 65535) cols = 65535;
+	if (rows < 1) rows = 1;
+	if (rows > 65535) rows = 65535;
+
+	width_bytes[0]  = (uint8_t)(cols & 0xFF);
+	width_bytes[1]  = (uint8_t)((cols >> 8) & 0xFF);
+	height_bytes[0] = (uint8_t)(rows & 0xFF);
+	height_bytes[1] = (uint8_t)((rows >> 8) & 0xFF);
+
+	EnterCriticalSection(&conn_cs);
+
+	init_packet(&pkt, MT_PTYPE_DATA, outiface->mac_addr, conn->server_mac,
+		conn->session_key, outcounter);
+	plen = add_control_packet(&pkt, MT_CPTYPE_TERM_WIDTH, width_bytes, 2);
+	plen2 = add_control_packet(&pkt, MT_CPTYPE_TERM_HEIGHT, height_bytes, 2);
+	if (plen < 0 || plen2 < 0) {
+		LeaveCriticalSection(&conn_cs);
+		return -1;
+	}
+
+	outcounter += plen + plen2;
+	send_packet_wait_ack(conn, &pkt);
+
+	LeaveCriticalSection(&conn_cs);
+	return 0;
 }
 
 /* Run connection loop - processes incoming data */

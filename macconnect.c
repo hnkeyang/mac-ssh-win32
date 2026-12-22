@@ -24,6 +24,7 @@
 #include "utils.h"
 #include "mndp.h"
 #include "mactelnet_conn.h"
+#include "vterm.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -57,13 +58,15 @@
 #define COL_BOARD 7
 #define COL_UPTIME 8
 
-/* Terminal window dimensions */
+/* Terminal window defaults */
 #define TERM_WIDTH 80
 #define TERM_HEIGHT 25
 #define CHAR_WIDTH 9
 #define CHAR_HEIGHT 16
 #define TERM_FONT_SIZE 14
 #define CURSOR_BLINK_MS 500
+#define SCROLLBACK_LINES 500
+#define TERM_DEFAULT_TITLE "MacConnect Terminal"
 
 /* Device info structure */
 struct device_info {
@@ -81,27 +84,55 @@ struct device_info {
 	unsigned int uptime;
 };
 
-/* Terminal buffer structure */
+/* One scrollback line captured from libvterm */
+struct history_line {
+	VTermScreenCell *cells;
+	int cols;
+};
+
+/* Terminal structure: libvterm owns the screen state, GDI renders cells */
 struct terminal {
 	HWND hWnd;
 	HANDLE hThread;
-	char screen[TERM_HEIGHT][TERM_WIDTH];
+	VTerm *vt;
+	VTermScreen *screen;
+	VTermState *state;
+	int rows;
+	int cols;
 	int cursor_x;
 	int cursor_y;
-	int saved_cursor_x;
-	int saved_cursor_y;
-	COLORREF fg_color;
-	COLORREF bg_color;
-	HFONT hFont;
 	BOOL cursor_visible;
-	BOOL escape_mode;
-	BOOL osc_mode;     /* TRUE while consuming OSC string (ESC ] ... BEL) */
-	char escape_seq[128];
-	int escape_len;
+	BOOL cursor_blink;
+	BOOL cursor_blink_on;
+	int cursor_shape;
+	BOOL mouse_mode;
+	BOOL focus_report;
+	BOOL altscreen;
+	COLORREF default_fg;
+	COLORREF default_bg;
+	HFONT hFont;
+	HFONT hFontBold;
+	HFONT hFontItalic;
+	HFONT hFontBoldItalic;
+	HFONT hFontFallback;
 	int char_w;
 	int char_h;
-	int scroll_top;    /* Top row of scroll region (0-based) */
-	int scroll_bottom; /* Bottom row of scroll region (0-based) */
+	/* Scrollback ring buffer */
+	struct history_line hist_lines[SCROLLBACK_LINES];
+	int hist_head;
+	int hist_count;
+	unsigned long long hist_total;
+	int scroll_offset;
+	/* Window title fragments from OSC 0/2 */
+	char title[256];
+	int title_len;
+	/* Input state */
+	BOOL suppress_char;
+	uint16_t pending_high;
+	/* Responses / key bytes queued from libvterm output callback */
+	char *out_buf;
+	size_t out_len;
+	size_t out_cap;
 };
 
 /* Connection context for callbacks */
@@ -151,10 +182,14 @@ static void CopySelectedRowToClipboard(void);
 
 /* Terminal functions */
 static BOOL CreateTerminalWindow(void);
-static void TerminalInit(void);
 static void TerminalPaint(HWND hWnd);
-static void TerminalPutChar(char c);
 static void TerminalProcessData(const unsigned char *data, int len);
+static void TerminalResetContent(void);
+static void TerminalPasteClipboard(void);
+static void TerminalCharInput(WPARAM wParam, VTermModifier mods);
+static void TerminalFlushOutput(void);
+static void TerminalResetScrollOnInput(void);
+static void terminal_invalidate_cursor_cell(void);
 static DWORD WINAPI TerminalThreadProc(LPVOID lpParam);
 
 /* Connection callbacks */
@@ -597,388 +632,1067 @@ static void CopySelectedRowToClipboard(void)
 }
 
 /* Terminal window functions */
-static void TerminalInit(void)
+
+static void terminal_blank_cell(VTermScreenCell *cell)
 {
-	memset(g_term.screen, ' ', sizeof(g_term.screen));
-	g_term.cursor_x = 0;
-	g_term.cursor_y = 0;
-	g_term.saved_cursor_x = 0;
-	g_term.saved_cursor_y = 0;
-	g_term.fg_color = RGB(192, 192, 192);
-	g_term.bg_color = RGB(0, 0, 0);
-	g_term.cursor_visible = TRUE;
-	g_term.escape_mode = FALSE;
-	g_term.osc_mode = FALSE;
-	g_term.escape_len = 0;
+	memset(cell, 0, sizeof(*cell));
+	cell->width = 1;
+	cell->chars[0] = ' ';
+	cell->fg.type = VTERM_COLOR_DEFAULT_FG;
+	cell->bg.type = VTERM_COLOR_DEFAULT_BG;
+}
+
+static void terminal_clear_history(void)
+{
+	int i;
+	for (i = 0; i < SCROLLBACK_LINES; i++) {
+		free(g_term.hist_lines[i].cells);
+		g_term.hist_lines[i].cells = NULL;
+		g_term.hist_lines[i].cols = 0;
+	}
+	g_term.hist_head = 0;
+	g_term.hist_count = 0;
+	g_term.hist_total = 0;
+	g_term.scroll_offset = 0;
+}
+
+static void terminal_apply_default_colors(void)
+{
+	VTermColor fg, bg;
+
+	if (!g_term.screen)
+		return;
+
+	vterm_color_rgb(&fg, GetRValue(g_term.default_fg), GetGValue(g_term.default_fg), GetBValue(g_term.default_fg));
+	vterm_color_rgb(&bg, GetRValue(g_term.default_bg), GetGValue(g_term.default_bg), GetBValue(g_term.default_bg));
+	vterm_screen_set_default_colors(g_term.screen, &fg, &bg);
+}
+
+static int terminal_history_push(int cols, const VTermScreenCell *cells)
+{
+	struct history_line *line;
+	VTermScreenCell *copy = NULL;
+
+	if (cols > 0 && cells) {
+		copy = (VTermScreenCell *)malloc((size_t)cols * sizeof(VTermScreenCell));
+		if (copy)
+			memcpy(copy, cells, (size_t)cols * sizeof(VTermScreenCell));
+	}
+
+	line = &g_term.hist_lines[g_term.hist_head];
+	free(line->cells);
+	line->cells = copy;
+	line->cols = copy ? cols : 0;
+
+	g_term.hist_head = (g_term.hist_head + 1) % SCROLLBACK_LINES;
+	if (g_term.hist_count < SCROLLBACK_LINES)
+		g_term.hist_count++;
+	g_term.hist_total++;
+
+	/* Keep the viewport anchored while the user is scrolled back. */
+	if (g_term.scroll_offset > 0) {
+		if (g_term.scroll_offset < g_term.hist_count)
+			g_term.scroll_offset++;
+		else
+			g_term.scroll_offset = g_term.hist_count;
+	}
+
+	return 1;
+}
+
+static int terminal_history_pop(int cols, VTermScreenCell *cells)
+{
+	struct history_line *line;
+	int slot;
+	int i;
+
+	if (g_term.hist_count <= 0)
+		return 0;
+
+	slot = (g_term.hist_head - 1 + SCROLLBACK_LINES) % SCROLLBACK_LINES;
+	line = &g_term.hist_lines[slot];
+
+	for (i = 0; i < cols; i++) {
+		if (line->cells && i < line->cols)
+			cells[i] = line->cells[i];
+		else
+			terminal_blank_cell(&cells[i]);
+	}
+
+	free(line->cells);
+	line->cells = NULL;
+	line->cols = 0;
+	g_term.hist_head = slot;
+	g_term.hist_count--;
+	if (g_term.hist_total > 0)
+		g_term.hist_total--;
+	if (g_term.scroll_offset > 0)
+		g_term.scroll_offset--;
+
+	return 1;
+}
+
+/* Fetch a cell for painting, either from the live screen or scrollback. */
+static void terminal_get_paint_cell(int row, int col, VTermScreenCell *cell)
+{
+	if (g_term.scroll_offset > 0) {
+		long long logical = (long long)g_term.hist_total + row - g_term.scroll_offset;
+
+		if (logical < (long long)g_term.hist_total) {
+			long long oldest = (long long)g_term.hist_total - (long long)g_term.hist_count;
+
+			if (logical >= oldest) {
+				int diff = (int)(g_term.hist_total - (unsigned long long)logical);
+				int slot = (g_term.hist_head - diff) % SCROLLBACK_LINES;
+
+				if (slot < 0)
+					slot += SCROLLBACK_LINES;
+
+				if (g_term.hist_lines[slot].cells && col < g_term.hist_lines[slot].cols) {
+					*cell = g_term.hist_lines[slot].cells[col];
+					return;
+				}
+			}
+
+			terminal_blank_cell(cell);
+			return;
+		}
+
+		{
+			int live_row = row - g_term.scroll_offset;
+
+			if (live_row >= 0 && live_row < g_term.rows && g_term.screen &&
+			    vterm_screen_get_cell(g_term.screen, (VTermPos){ live_row, col }, cell))
+				return;
+		}
+
+		terminal_blank_cell(cell);
+		return;
+	}
+
+	if (g_term.screen &&
+	    vterm_screen_get_cell(g_term.screen, (VTermPos){ row, col }, cell))
+		return;
+
+	terminal_blank_cell(cell);
+}
+
+static COLORREF terminal_resolve_color(VTermColor col, BOOL is_bg)
+{
+	if (col.type & VTERM_COLOR_DEFAULT_MASK)
+		return is_bg ? g_term.default_bg : g_term.default_fg;
+
+	if (VTERM_COLOR_IS_INDEXED(&col) && g_term.screen)
+		vterm_screen_convert_color_to_rgb(g_term.screen, &col);
+
+	if (VTERM_COLOR_IS_RGB(&col))
+		return RGB(col.rgb.red, col.rgb.green, col.rgb.blue);
+
+	return is_bg ? g_term.default_bg : g_term.default_fg;
+}
+
+static HFONT terminal_font_for_cell(const VTermScreenCell *cell, int width)
+{
+	if (width > 1 && g_term.hFontFallback)
+		return g_term.hFontFallback;
+
+	if (cell->attrs.bold && cell->attrs.italic && g_term.hFontBoldItalic)
+		return g_term.hFontBoldItalic;
+	if (cell->attrs.bold && g_term.hFontBold)
+		return g_term.hFontBold;
+	if (cell->attrs.italic && g_term.hFontItalic)
+		return g_term.hFontItalic;
+	return g_term.hFont;
+}
+
+static int terminal_cell_text(const VTermScreenCell *cell, wchar_t *out, int out_cap)
+{
+	int i;
+	int n = 0;
+
+	if (!cell || cell->chars[0] == 0 || cell->chars[0] == (uint32_t)-1)
+		return 0;
+	if (cell->chars[0] == ' ' && cell->chars[1] == 0)
+		return 0;
+
+	for (i = 0; i < VTERM_MAX_CHARS_PER_CELL && n < out_cap; i++) {
+		uint32_t cp = cell->chars[i];
+
+		if (cp == 0)
+			break;
+		if (cp == (uint32_t)-1)
+			break;
+		if (cp < 0x20 || cp == 0x7f)
+			cp = ' ';
+
+		if (cp <= 0xffff) {
+			out[n++] = (wchar_t)cp;
+		} else if (cp <= 0x10ffff && n + 1 < out_cap) {
+			cp -= 0x10000;
+			out[n++] = (wchar_t)(0xd800 + (cp >> 10));
+			out[n++] = (wchar_t)(0xdc00 + (cp & 0x3ff));
+		}
+	}
+
+	return n;
+}
+
+static void terminal_invalidate_cursor_cell(void)
+{
+	RECT r;
+
+	if (!g_term.hWnd || g_term.scroll_offset > 0)
+		return;
+	if (g_term.char_w <= 0 || g_term.char_h <= 0)
+		return;
+	if (g_term.cursor_x < 0 || g_term.cursor_y < 0 ||
+	    g_term.cursor_x >= g_term.cols || g_term.cursor_y >= g_term.rows)
+		return;
+
+	r.left = g_term.cursor_x * g_term.char_w;
+	r.top = g_term.cursor_y * g_term.char_h;
+	r.right = r.left + g_term.char_w;
+	r.bottom = r.top + g_term.char_h;
+	InvalidateRect(g_term.hWnd, &r, FALSE);
+}
+
+static void terminal_invalidate_cell_rect(int row, int col)
+{
+	RECT r;
+
+	if (!g_term.hWnd || g_term.scroll_offset > 0)
+		return;
+	if (g_term.char_w <= 0 || g_term.char_h <= 0)
+		return;
+	if (row < 0 || col < 0 || row >= g_term.rows || col >= g_term.cols)
+		return;
+
+	r.left = col * g_term.char_w;
+	r.top = row * g_term.char_h;
+	r.right = r.left + g_term.char_w;
+	r.bottom = r.top + g_term.char_h;
+	InvalidateRect(g_term.hWnd, &r, FALSE);
+}
+
+static int terminal_cb_damage(VTermRect rect, void *user)
+{
+	RECT r;
+
+	(void)user;
+
+	if (!g_term.hWnd)
+		return 1;
+	if (g_term.scroll_offset > 0 || g_term.char_w <= 0 || g_term.char_h <= 0) {
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+		return 1;
+	}
+
+	r.left = rect.start_col * g_term.char_w;
+	r.top = rect.start_row * g_term.char_h;
+	r.right = rect.end_col * g_term.char_w;
+	r.bottom = rect.end_row * g_term.char_h;
+	InvalidateRect(g_term.hWnd, &r, FALSE);
+	return 1;
+}
+
+static int terminal_cb_moverect(VTermRect dest, VTermRect src, void *user)
+{
+	(void)dest;
+	(void)src;
+	(void)user;
+
+	if (g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+	return 1;
+}
+
+static int terminal_cb_movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user)
+{
+	int old_x = g_term.cursor_x;
+	int old_y = g_term.cursor_y;
+
+	(void)oldpos;
+	(void)user;
+
+	g_term.cursor_x = pos.col;
+	g_term.cursor_y = pos.row;
+	g_term.cursor_visible = visible ? TRUE : FALSE;
+	g_term.cursor_blink_on = TRUE;
+
+	terminal_invalidate_cell_rect(old_y, old_x);
+	terminal_invalidate_cursor_cell();
+	return 1;
+}
+
+static int terminal_cb_settermprop(VTermProp prop, VTermValue *val, void *user)
+{
+	(void)user;
+
+	switch (prop) {
+	case VTERM_PROP_CURSORVISIBLE:
+		g_term.cursor_visible = val->boolean ? TRUE : FALSE;
+		terminal_invalidate_cursor_cell();
+		break;
+
+	case VTERM_PROP_CURSORBLINK:
+		g_term.cursor_blink = val->boolean ? TRUE : FALSE;
+		g_term.cursor_blink_on = TRUE;
+		terminal_invalidate_cursor_cell();
+		break;
+
+	case VTERM_PROP_CURSORSHAPE:
+		g_term.cursor_shape = val->number;
+		terminal_invalidate_cursor_cell();
+		break;
+
+	case VTERM_PROP_ALTSCREEN:
+		g_term.altscreen = val->boolean ? TRUE : FALSE;
+		g_term.scroll_offset = 0;
+		if (g_term.hWnd)
+			InvalidateRect(g_term.hWnd, NULL, FALSE);
+		break;
+
+	case VTERM_PROP_TITLE:
+		if (val->string.initial)
+			g_term.title_len = 0;
+		if (val->string.str && val->string.len > 0) {
+			int n = (int)val->string.len;
+			int room = (int)sizeof(g_term.title) - 1 - g_term.title_len;
+
+			if (n > room)
+				n = room;
+			if (n > 0) {
+				memcpy(g_term.title + g_term.title_len, val->string.str, (size_t)n);
+				g_term.title_len += n;
+			}
+		}
+		if (g_term.title_len >= 0 && g_term.title_len < (int)sizeof(g_term.title))
+			g_term.title[g_term.title_len] = '\0';
+		if (val->string.final && g_term.hWnd) {
+			const char *title = g_term.title_len ? g_term.title : TERM_DEFAULT_TITLE;
+			wchar_t wtitle[256];
+
+			if (MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 256) > 0)
+				SetWindowTextW(g_term.hWnd, wtitle);
+			else
+				SetWindowTextA(g_term.hWnd, title);
+		}
+		break;
+
+	case VTERM_PROP_MOUSE:
+		g_term.mouse_mode = (val->number != VTERM_PROP_MOUSE_NONE) ? TRUE : FALSE;
+		break;
+
+	case VTERM_PROP_FOCUSREPORT:
+		g_term.focus_report = val->boolean ? TRUE : FALSE;
+		break;
+
+	case VTERM_PROP_REVERSE:
+		if (g_term.hWnd)
+			InvalidateRect(g_term.hWnd, NULL, FALSE);
+		break;
+
+	default:
+		break;
+	}
+
+	return 1;
+}
+
+static int terminal_cb_bell(void *user)
+{
+	(void)user;
+	MessageBeep(MB_OK);
+	return 1;
+}
+
+static int terminal_cb_resize(int rows, int cols, void *user)
+{
+	(void)rows;
+	(void)cols;
+	(void)user;
+
+	if (g_term.hWnd)
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+	return 1;
+}
+
+static int terminal_cb_sb_pushline(int cols, const VTermScreenCell *cells, void *user)
+{
+	(void)user;
+	return terminal_history_push(cols, cells);
+}
+
+static int terminal_cb_sb_popline(int cols, VTermScreenCell *cells, void *user)
+{
+	(void)user;
+	return terminal_history_pop(cols, cells);
+}
+
+static int terminal_cb_sb_clear(void *user)
+{
+	(void)user;
+	terminal_clear_history();
+	return 1;
+}
+
+static void terminal_output_cb(const char *s, size_t len, void *user)
+{
+	(void)user;
+
+	if (!s || len == 0)
+		return;
+
+	if (g_term.out_len + len > g_term.out_cap) {
+		size_t new_cap = g_term.out_cap ? g_term.out_cap : 4096;
+		char *new_buf;
+
+		while (new_cap < g_term.out_len + len)
+			new_cap *= 2;
+		new_buf = (char *)realloc(g_term.out_buf, new_cap);
+		if (!new_buf)
+			return;
+		g_term.out_buf = new_buf;
+		g_term.out_cap = new_cap;
+	}
+
+	memcpy(g_term.out_buf + g_term.out_len, s, len);
+	g_term.out_len += len;
+}
+
+static void TerminalFlushOutput(void)
+{
+	size_t off = 0;
+
+	if (g_term.out_len == 0)
+		return;
+
+	if (g_conn_ctx.connected && g_conn.connected) {
+		while (off < g_term.out_len) {
+			size_t chunk = g_term.out_len - off;
+
+			if (chunk > 1024)
+				chunk = 1024;
+			if (mactelnet_send(&g_conn, (const unsigned char *)g_term.out_buf + off, (int)chunk) < 0)
+				break;
+			off += chunk;
+		}
+	}
+
+	g_term.out_len = 0;
+}
+
+static void TerminalResetScrollOnInput(void)
+{
+	if (g_term.scroll_offset > 0) {
+		g_term.scroll_offset = 0;
+		if (g_term.hWnd)
+			InvalidateRect(g_term.hWnd, NULL, FALSE);
+	}
+	if (!g_term.cursor_blink_on) {
+		g_term.cursor_blink_on = TRUE;
+		terminal_invalidate_cursor_cell();
+	}
+}
+
+static BOOL TerminalCreateResources(void)
+{
+	HDC hdc;
+	HFONT hOldFont;
+	TEXTMETRIC tm;
+	SIZE sz;
+
+	g_term.default_fg = RGB(192, 192, 192);
+	g_term.default_bg = RGB(0, 0, 0);
+	g_term.rows = TERM_HEIGHT;
+	g_term.cols = TERM_WIDTH;
 	g_term.char_w = CHAR_WIDTH;
 	g_term.char_h = CHAR_HEIGHT;
-	g_term.scroll_top = 0;
-	g_term.scroll_bottom = TERM_HEIGHT - 1;
+
+	g_term.hFont = CreateFont(
+		-TERM_FONT_SIZE, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+		DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, "Consolas");
+	g_term.hFontBold = CreateFont(
+		-TERM_FONT_SIZE, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+		DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, "Consolas");
+	g_term.hFontItalic = CreateFont(
+		-TERM_FONT_SIZE, 0, 0, 0, FW_NORMAL, TRUE, FALSE, FALSE,
+		DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, "Consolas");
+	g_term.hFontBoldItalic = CreateFont(
+		-TERM_FONT_SIZE, 0, 0, 0, FW_BOLD, TRUE, FALSE, FALSE,
+		DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, "Consolas");
+	g_term.hFontFallback = CreateFont(
+		-TERM_FONT_SIZE, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+		DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, "Microsoft YaHei");
+
+	if (!g_term.hFont)
+		return FALSE;
+
+	hdc = GetDC(g_term.hWnd);
+	if (hdc) {
+		hOldFont = (HFONT)SelectObject(hdc, g_term.hFont);
+		if (GetTextMetrics(hdc, &tm)) {
+			g_term.char_h = tm.tmHeight + tm.tmExternalLeading;
+			g_term.char_w = tm.tmAveCharWidth;
+			if (GetTextExtentPoint32W(hdc, L"MMMMMMMMMM", 10, &sz) && sz.cx > 0)
+				g_term.char_w = (sz.cx + 5) / 10;
+		}
+		SelectObject(hdc, hOldFont);
+		ReleaseDC(g_term.hWnd, hdc);
+	}
+
+	if (g_term.char_w <= 0)
+		g_term.char_w = CHAR_WIDTH;
+	if (g_term.char_h <= 0)
+		g_term.char_h = CHAR_HEIGHT;
+
+	g_term.vt = vterm_new(g_term.rows, g_term.cols);
+	if (!g_term.vt)
+		return FALSE;
+
+	vterm_set_utf8(g_term.vt, 1);
+	g_term.state = vterm_obtain_state(g_term.vt);
+	g_term.screen = vterm_obtain_screen(g_term.vt);
+	if (!g_term.screen)
+		return FALSE;
+
+	{
+		static const VTermScreenCallbacks callbacks = {
+			.damage = terminal_cb_damage,
+			.moverect = terminal_cb_moverect,
+			.movecursor = terminal_cb_movecursor,
+			.settermprop = terminal_cb_settermprop,
+			.bell = terminal_cb_bell,
+			.resize = terminal_cb_resize,
+			.sb_pushline = terminal_cb_sb_pushline,
+			.sb_popline = terminal_cb_sb_popline,
+			.sb_clear = terminal_cb_sb_clear,
+		};
+		vterm_screen_set_callbacks(g_term.screen, &callbacks, &g_term);
+	}
+
+	vterm_screen_enable_altscreen(g_term.screen, 1);
+	vterm_screen_enable_reflow(g_term.screen, true);
+	vterm_screen_set_damage_merge(g_term.screen, VTERM_DAMAGE_ROW);
+	vterm_output_set_callback(g_term.vt, terminal_output_cb, &g_term);
+
+	return TRUE;
+}
+
+static void TerminalDestroyResources(void)
+{
+	if (g_term.vt) {
+		vterm_free(g_term.vt);
+		g_term.vt = NULL;
+		g_term.screen = NULL;
+		g_term.state = NULL;
+	}
+
+	terminal_clear_history();
+	free(g_term.out_buf);
+	g_term.out_buf = NULL;
+	g_term.out_len = 0;
+	g_term.out_cap = 0;
+
+	if (g_term.hFontBoldItalic) { DeleteObject(g_term.hFontBoldItalic); g_term.hFontBoldItalic = NULL; }
+	if (g_term.hFontBold) { DeleteObject(g_term.hFontBold); g_term.hFontBold = NULL; }
+	if (g_term.hFontItalic) { DeleteObject(g_term.hFontItalic); g_term.hFontItalic = NULL; }
+	if (g_term.hFontFallback) { DeleteObject(g_term.hFontFallback); g_term.hFontFallback = NULL; }
+	if (g_term.hFont) { DeleteObject(g_term.hFont); g_term.hFont = NULL; }
+}
+
+static void TerminalResetContent(void)
+{
+	terminal_clear_history();
+	g_term.cursor_x = 0;
+	g_term.cursor_y = 0;
+	g_term.cursor_visible = TRUE;
+	g_term.cursor_blink = TRUE;
+	g_term.cursor_blink_on = TRUE;
+	g_term.cursor_shape = VTERM_PROP_CURSORSHAPE_BLOCK;
+	g_term.mouse_mode = FALSE;
+	g_term.focus_report = FALSE;
+	g_term.altscreen = FALSE;
+	g_term.scroll_offset = 0;
+	g_term.title_len = 0;
+	g_term.title[0] = '\0';
+	g_term.suppress_char = FALSE;
+	g_term.pending_high = 0;
+	g_term.out_len = 0;
+
+	if (g_term.screen && g_term.state) {
+		VTermValue val;
+		/* Force the primary screen back if a previous session died in alt screen. */
+		val.boolean = 0;
+		vterm_state_set_termprop(g_term.state, VTERM_PROP_ALTSCREEN, &val);
+		vterm_screen_reset(g_term.screen, 1);
+		terminal_apply_default_colors();
+	}
+
+	g_term.cursor_x = 0;
+	g_term.cursor_y = 0;
+	g_term.cursor_blink_on = TRUE;
+	g_term.scroll_offset = 0;
+
+	if (g_term.hWnd) {
+		SetWindowTextA(g_term.hWnd, TERM_DEFAULT_TITLE);
+		InvalidateRect(g_term.hWnd, NULL, FALSE);
+	}
 }
 
 static void TerminalPaint(HWND hWnd)
 {
 	PAINTSTRUCT ps;
 	HDC hdc = BeginPaint(hWnd, &ps);
-	
-	RECT rect;
-	GetClientRect(hWnd, &rect);
-	
-	int cw = g_term.char_w;
-	int ch = g_term.char_h;
-	
-	/* Double-buffer: render to offscreen bitmap, then blit */
-	HDC hdcMem = CreateCompatibleDC(hdc);
-	HBITMAP hBmp = CreateCompatibleBitmap(hdc, rect.right, rect.bottom);
-	HBITMAP hOldBmp = (HBITMAP)SelectObject(hdcMem, hBmp);
-	
-	/* Fill entire background */
-	HBRUSH hBrush = CreateSolidBrush(g_term.bg_color);
-	FillRect(hdcMem, &rect, hBrush);
-	DeleteObject(hBrush);
-	
-	/* Set up font and colors */
-	SelectObject(hdcMem, g_term.hFont);
-	SetTextColor(hdcMem, g_term.fg_color);
-	SetBkColor(hdcMem, g_term.bg_color);
-	SetBkMode(hdcMem, OPAQUE);
-	
-	/* Draw every row as full TERM_WIDTH to avoid ghost characters.
-	 * Force uniform dx spacing so cursor pixel position matches screen buffer column. */
-	char line[TERM_WIDTH + 1];
-	INT dx[TERM_WIDTH];
-	for (int x = 0; x < TERM_WIDTH; x++) dx[x] = cw;
-	for (int y = 0; y < TERM_HEIGHT; y++) {
-		memcpy(line, g_term.screen[y], TERM_WIDTH);
-		/* Replace non-printable chars with space */
-		for (int x = 0; x < TERM_WIDTH; x++) {
-			if ((unsigned char)line[x] < 32)
-				line[x] = ' ';
+	RECT dirty = ps.rcPaint;
+	HDC hdcMem;
+	HBITMAP hBmp;
+	HBITMAP hOldBmp;
+	HBRUSH brush;
+	RECT local;
+	int dw, dh;
+	int cw, ch;
+	int row_start, row_end, col_start, col_end;
+	int row, col;
+	HFONT curFont = NULL;
+
+	if (!g_term.vt || !g_term.screen || IsRectEmpty(&dirty)) {
+		EndPaint(hWnd, &ps);
+		return;
+	}
+
+	cw = g_term.char_w;
+	ch = g_term.char_h;
+	if (cw <= 0 || ch <= 0) {
+		EndPaint(hWnd, &ps);
+		return;
+	}
+
+	dw = dirty.right - dirty.left;
+	dh = dirty.bottom - dirty.top;
+	if (dw <= 0 || dh <= 0) {
+		EndPaint(hWnd, &ps);
+		return;
+	}
+
+	hdcMem = CreateCompatibleDC(hdc);
+	hBmp = CreateCompatibleBitmap(hdc, dw, dh);
+	hOldBmp = (HBITMAP)SelectObject(hdcMem, hBmp);
+
+	brush = (HBRUSH)GetStockObject(DC_BRUSH);
+	SetDCBrushColor(hdcMem, g_term.default_bg);
+	local.left = 0;
+	local.top = 0;
+	local.right = dw;
+	local.bottom = dh;
+	FillRect(hdcMem, &local, brush);
+	SetBkMode(hdcMem, TRANSPARENT);
+
+	row_start = dirty.top / ch;
+	if (row_start < 0)
+		row_start = 0;
+	row_end = (dirty.bottom + ch - 1) / ch;
+	if (row_end > g_term.rows)
+		row_end = g_term.rows;
+
+	col_start = dirty.left / cw;
+	if (col_start < 0)
+		col_start = 0;
+	col_end = (dirty.right + cw - 1) / cw;
+	if (col_end > g_term.cols)
+		col_end = g_term.cols;
+
+	/* Do not start in the middle of a double-width character. */
+	if (row_start < row_end && col_start > 0) {
+		while (col_start > 0) {
+			VTermScreenCell probe;
+			terminal_get_paint_cell(row_start, col_start, &probe);
+			if (probe.chars[0] == (uint32_t)-1)
+				col_start--;
+			else
+				break;
 		}
-		line[TERM_WIDTH] = '\0';
-		ExtTextOut(hdcMem, 0, y * ch, ETO_OPAQUE, NULL, line, TERM_WIDTH, dx);
 	}
-	
-	/* Draw cursor block (inverted) */
-	if (g_term.cursor_visible) {
-		RECT cursorRect;
-		cursorRect.left = g_term.cursor_x * cw;
-		cursorRect.top = g_term.cursor_y * ch;
-		cursorRect.right = cursorRect.left + cw;
-		cursorRect.bottom = cursorRect.top + ch;
-		InvertRect(hdcMem, &cursorRect);
+
+	for (row = row_start; row < row_end; row++) {
+		col = col_start;
+		while (col < col_end) {
+			VTermScreenCell cell;
+			COLORREF fg, bg;
+			int width;
+			int x, y, w;
+			wchar_t wbuf[64];
+			int wlen;
+
+			terminal_get_paint_cell(row, col, &cell);
+
+			if (cell.chars[0] == (uint32_t)-1) {
+				col++;
+				continue;
+			}
+
+			width = cell.width >= 1 ? cell.width : 1;
+			if (col + width > g_term.cols)
+				width = g_term.cols - col;
+			if (width < 1)
+				width = 1;
+
+			fg = terminal_resolve_color(cell.fg, FALSE);
+			bg = terminal_resolve_color(cell.bg, TRUE);
+			if (cell.attrs.reverse) {
+				COLORREF tmp = fg;
+				fg = bg;
+				bg = tmp;
+			}
+			if (cell.attrs.conceal)
+				fg = bg;
+
+			x = col * cw - dirty.left;
+			y = row * ch - dirty.top;
+			w = width * cw;
+
+			if (bg != g_term.default_bg) {
+				RECT r;
+				r.left = x;
+				r.top = y;
+				r.right = x + w;
+				r.bottom = y + ch;
+				SetDCBrushColor(hdcMem, bg);
+				FillRect(hdcMem, &r, brush);
+			}
+
+			wlen = terminal_cell_text(&cell, wbuf, 64);
+			if (wlen > 0 && !cell.attrs.conceal) {
+				HFONT font = terminal_font_for_cell(&cell, width);
+				if (font && font != curFont) {
+					SelectObject(hdcMem, font);
+					curFont = font;
+				}
+				SetTextColor(hdcMem, fg);
+				ExtTextOutW(hdcMem, x, y, 0, NULL, wbuf, (UINT)wlen, NULL);
+			}
+
+			if (cell.attrs.underline && !cell.attrs.conceal) {
+				RECT ur;
+				SetDCBrushColor(hdcMem, fg);
+				ur.left = x;
+				ur.right = x + w;
+				ur.bottom = y + ch;
+				ur.top = ur.bottom - 1;
+				FillRect(hdcMem, &ur, brush);
+				if (cell.attrs.underline == VTERM_UNDERLINE_DOUBLE) {
+					ur.bottom -= 1;
+					ur.top = ur.bottom - 1;
+					FillRect(hdcMem, &ur, brush);
+				}
+			}
+
+			if (cell.attrs.strike && !cell.attrs.conceal) {
+				RECT sr;
+				SetDCBrushColor(hdcMem, fg);
+				sr.left = x;
+				sr.right = x + w;
+				sr.top = y + ch / 2;
+				sr.bottom = sr.top + 1;
+				FillRect(hdcMem, &sr, brush);
+			}
+
+			col += width;
+		}
 	}
-	
-	/* Blit offscreen buffer to screen */
-	BitBlt(hdc, 0, 0, rect.right, rect.bottom, hdcMem, 0, 0, SRCCOPY);
-	
-	/* Cleanup */
+
+	if (g_term.scroll_offset == 0 && g_term.cursor_visible &&
+	    (!g_term.cursor_blink || g_term.cursor_blink_on) &&
+	    g_term.cursor_x >= 0 && g_term.cursor_y >= 0 &&
+	    g_term.cursor_x < g_term.cols && g_term.cursor_y < g_term.rows) {
+		RECT cur, inter;
+		int cx = g_term.cursor_x * cw - dirty.left;
+		int cy = g_term.cursor_y * ch - dirty.top;
+
+		cur.left = cx;
+		cur.top = cy;
+		cur.right = cx + cw;
+		cur.bottom = cy + ch;
+
+		if (IntersectRect(&inter, &cur, &local)) {
+			if (g_term.cursor_shape == VTERM_PROP_CURSORSHAPE_UNDERLINE) {
+				RECT r;
+				r.left = cx;
+				r.right = cx + cw;
+				r.bottom = cy + ch;
+				r.top = r.bottom - 2;
+				SetDCBrushColor(hdcMem, g_term.default_fg);
+				FillRect(hdcMem, &r, brush);
+			} else if (g_term.cursor_shape == VTERM_PROP_CURSORSHAPE_BAR_LEFT) {
+				RECT r;
+				r.left = cx;
+				r.right = cx + 2;
+				r.top = cy;
+				r.bottom = cy + ch;
+				SetDCBrushColor(hdcMem, g_term.default_fg);
+				FillRect(hdcMem, &r, brush);
+			} else {
+				InvertRect(hdcMem, &cur);
+			}
+		}
+	}
+
+	BitBlt(hdc, dirty.left, dirty.top, dw, dh, hdcMem, 0, 0, SRCCOPY);
+
 	SelectObject(hdcMem, hOldBmp);
 	DeleteObject(hBmp);
 	DeleteDC(hdcMem);
-	
 	EndPaint(hWnd, &ps);
-}
-
-static void TerminalScrollUp(void)
-{
-	int top = g_term.scroll_top;
-	int bot = g_term.scroll_bottom;
-	if (bot > top)
-		memmove(g_term.screen[top], g_term.screen[top + 1], (bot - top) * TERM_WIDTH);
-	memset(g_term.screen[bot], ' ', TERM_WIDTH);
-}
-
-static void TerminalScrollDown(void)
-{
-	int top = g_term.scroll_top;
-	int bot = g_term.scroll_bottom;
-	if (bot > top)
-		memmove(g_term.screen[top + 1], g_term.screen[top], (bot - top) * TERM_WIDTH);
-	memset(g_term.screen[top], ' ', TERM_WIDTH);
-}
-
-static void TerminalEraseLine(void)
-{
-	memset(g_term.screen[g_term.cursor_y], ' ', TERM_WIDTH);
-}
-
-static void TerminalEraseScreen(void)
-{
-	for (int y = 0; y < TERM_HEIGHT; y++)
-		memset(g_term.screen[y], ' ', TERM_WIDTH);
-	g_term.cursor_x = 0;
-	g_term.cursor_y = 0;
-}
-
-static void TerminalProcessEscape(void)
-{
-	if (g_term.escape_len < 2)
-		return;
-
-	/* 2-char escape sequences: ESC + letter, no '[' */
-	if (g_term.escape_seq[1] != '[') {
-		switch ((unsigned char)g_term.escape_seq[1]) {
-		case 'M': /* Reverse Index */
-			if (g_term.cursor_y <= g_term.scroll_top)
-				TerminalScrollDown();
-			else
-				g_term.cursor_y--;
-			break;
-		case 'D': /* Index */
-			if (g_term.cursor_y >= g_term.scroll_bottom)
-				TerminalScrollUp();
-			else
-				g_term.cursor_y++;
-			break;
-		case '7': /* Save cursor */
-			g_term.saved_cursor_x = g_term.cursor_x;
-			g_term.saved_cursor_y = g_term.cursor_y;
-			break;
-		case '8': /* Restore cursor */
-			g_term.cursor_x = g_term.saved_cursor_x;
-			g_term.cursor_y = g_term.saved_cursor_y;
-			break;
-		}
-		return;
-	}
-
-	/* CSI: need at least ESC [ type */
-	if (g_term.escape_len < 3)
-		return;
-
-	char type = g_term.escape_seq[g_term.escape_len - 1];
-
-	/* Copy params area (skip 'ESC [') into mutable buffer, strip trailing type */
-	char pb[128];
-	strncpy(pb, g_term.escape_seq + 2, sizeof(pb) - 1);
-	pb[sizeof(pb) - 1] = '\0';
-	int pblen = (int)strlen(pb);
-	if (pblen > 0) pb[pblen - 1] = '\0'; /* remove the type char */
-	char *p = pb;
-	if (*p == '?' || *p == '>') p++; /* skip private prefix */
-
-	switch (type) {
-	case 'H': case 'f': {
-		int row = 1, col = 1;
-		char *semi = strchr(p, ';');
-		if (semi) { *semi = '\0'; row = atoi(p); col = atoi(semi + 1); }
-		else { row = atoi(p); }
-		if (row < 1) row = 1; if (col < 1) col = 1;
-		g_term.cursor_y = row - 1;
-		g_term.cursor_x = col - 1;
-		if (g_term.cursor_y >= TERM_HEIGHT) g_term.cursor_y = TERM_HEIGHT - 1;
-		if (g_term.cursor_x >= TERM_WIDTH)  g_term.cursor_x = TERM_WIDTH - 1;
-		break;
-	}
-	case 'A': { int n = atoi(p); if (n<1) n=1; g_term.cursor_y -= n; if (g_term.cursor_y < 0) g_term.cursor_y = 0; break; }
-	case 'B': { int n = atoi(p); if (n<1) n=1; g_term.cursor_y += n; if (g_term.cursor_y >= TERM_HEIGHT) g_term.cursor_y = TERM_HEIGHT-1; break; }
-	case 'C': { int n = atoi(p); if (n<1) n=1; g_term.cursor_x += n; if (g_term.cursor_x >= TERM_WIDTH) g_term.cursor_x = TERM_WIDTH-1; break; }
-	case 'D': { int n = atoi(p); if (n<1) n=1; g_term.cursor_x -= n; if (g_term.cursor_x < 0) g_term.cursor_x = 0; break; }
-	case 'E': { int n = atoi(p); if (n<1) n=1; g_term.cursor_y += n; g_term.cursor_x = 0; if (g_term.cursor_y >= TERM_HEIGHT) g_term.cursor_y = TERM_HEIGHT-1; break; }
-	case 'F': { int n = atoi(p); if (n<1) n=1; g_term.cursor_y -= n; g_term.cursor_x = 0; if (g_term.cursor_y < 0) g_term.cursor_y = 0; break; }
-	case 'G': { /* Cursor Horizontal Absolute */
-		int col = atoi(p); if (col < 1) col = 1;
-		g_term.cursor_x = col - 1;
-		if (g_term.cursor_x >= TERM_WIDTH) g_term.cursor_x = TERM_WIDTH - 1;
-		break;
-	}
-	case 'd': { /* Cursor Vertical Absolute */
-		int row = atoi(p); if (row < 1) row = 1;
-		g_term.cursor_y = row - 1;
-		if (g_term.cursor_y >= TERM_HEIGHT) g_term.cursor_y = TERM_HEIGHT - 1;
-		break;
-	}
-	case 'J': {
-		int mode = (*p >= '0' && *p <= '9') ? (*p - '0') : 0;
-		if (mode == 2) { TerminalEraseScreen(); }
-		else if (mode == 1) {
-			for (int y = 0; y < g_term.cursor_y; y++) memset(g_term.screen[y], ' ', TERM_WIDTH);
-			memset(g_term.screen[g_term.cursor_y], ' ', g_term.cursor_x + 1);
-		} else {
-			memset(&g_term.screen[g_term.cursor_y][g_term.cursor_x], ' ', TERM_WIDTH - g_term.cursor_x);
-			for (int y = g_term.cursor_y + 1; y < TERM_HEIGHT; y++) memset(g_term.screen[y], ' ', TERM_WIDTH);
-		}
-		break;
-	}
-	case 'K': {
-		int mode = (*p >= '0' && *p <= '9') ? (*p - '0') : 0;
-		if (mode == 2) TerminalEraseLine();
-		else if (mode == 1) memset(g_term.screen[g_term.cursor_y], ' ', g_term.cursor_x + 1);
-		else memset(&g_term.screen[g_term.cursor_y][g_term.cursor_x], ' ', TERM_WIDTH - g_term.cursor_x);
-		break;
-	}
-	case 'L': { int n = atoi(p); if (n<1) n=1; for (int i=0;i<n;i++) TerminalScrollDown(); break; }
-	case 'M': { int n = atoi(p); if (n<1) n=1; for (int i=0;i<n;i++) TerminalScrollUp();   break; }
-	case 'P': { /* Delete characters */
-		int n = atoi(p); if (n<1) n=1;
-		int cx = g_term.cursor_x;
-		if (cx + n > TERM_WIDTH) n = TERM_WIDTH - cx;
-		memmove(&g_term.screen[g_term.cursor_y][cx], &g_term.screen[g_term.cursor_y][cx+n], TERM_WIDTH-cx-n);
-		memset(&g_term.screen[g_term.cursor_y][TERM_WIDTH-n], ' ', n);
-		break;
-	}
-	case '@': { /* Insert characters */
-		int n = atoi(p); if (n<1) n=1;
-		int cx = g_term.cursor_x;
-		if (cx + n > TERM_WIDTH) n = TERM_WIDTH - cx;
-		memmove(&g_term.screen[g_term.cursor_y][cx+n], &g_term.screen[g_term.cursor_y][cx], TERM_WIDTH-cx-n);
-		memset(&g_term.screen[g_term.cursor_y][cx], ' ', n);
-		break;
-	}
-	case 'r': { /* Set scrolling region */
-		int top = 1, bot = TERM_HEIGHT;
-		char *semi = strchr(p, ';');
-		if (semi) { *semi = '\0'; top = atoi(p); bot = atoi(semi + 1); }
-		if (top < 1) top = 1;
-		if (bot > TERM_HEIGHT) bot = TERM_HEIGHT;
-		if (top < bot) { g_term.scroll_top = top - 1; g_term.scroll_bottom = bot - 1; }
-		g_term.cursor_x = 0; g_term.cursor_y = g_term.scroll_top;
-		break;
-	}
-	case 'n': { /* Device Status Report — respond with cursor position */
-		int mode = (*p >= '0' && *p <= '9') ? (*p - '0') : 0;
-		if (mode == 6) {
-			char resp[32];
-			snprintf(resp, sizeof(resp), "\x1b[%d;%dR", g_term.cursor_y+1, g_term.cursor_x+1);
-			mactelnet_send(&g_conn, (unsigned char *)resp, (int)strlen(resp));
-		}
-		break;
-	}
-	case 'X': { /* Erase N characters (ECH) — no cursor move */
-		int n = atoi(p); if (n < 1) n = 1;
-		int cx = g_term.cursor_x;
-		if (cx + n > TERM_WIDTH) n = TERM_WIDTH - cx;
-		memset(&g_term.screen[g_term.cursor_y][cx], ' ', n);
-		break;
-	}
-	case 'h': /* DEC private set */
-		if (*pb == '?') {
-			int mode = atoi(p);
-			if (mode == 25) g_term.cursor_visible = TRUE;
-			/* 1049: alt screen — not supported, ignore */
-		}
-		break;
-	case 'l': /* DEC private reset */
-		if (*pb == '?') {
-			int mode = atoi(p);
-			if (mode == 25) g_term.cursor_visible = FALSE;
-		}
-		break;
-	case 's': g_term.saved_cursor_x = g_term.cursor_x; g_term.saved_cursor_y = g_term.cursor_y; break;
-	case 'u': g_term.cursor_x = g_term.saved_cursor_x; g_term.cursor_y = g_term.saved_cursor_y; break;
-	default: break; /* ignore h, l, m, etc. */
-	}
-}
-
-/* Process a single character */
-static void TerminalPutChar(char c)
-{
-	/* OSC mode: swallow everything until BEL or ESC (start of ESC \) */
-	if (g_term.osc_mode) {
-		if (c == '\a') {
-			/* BEL terminates OSC */
-			g_term.osc_mode = FALSE;
-		} else if (c == 0x1B) {
-			/* ESC could be start of ST (ESC \); exit OSC and begin new escape */
-			g_term.osc_mode = FALSE;
-			g_term.escape_mode = TRUE;
-			g_term.escape_len = 0;
-			g_term.escape_seq[g_term.escape_len++] = c;
-			g_term.escape_seq[g_term.escape_len] = '\0';
-		}
-		/* all other chars inside OSC are silently consumed */
-		return;
-	}
-
-	if (g_term.escape_mode) {
-		if (g_term.escape_len < (int)sizeof(g_term.escape_seq) - 1) {
-			g_term.escape_seq[g_term.escape_len++] = c;
-			g_term.escape_seq[g_term.escape_len] = '\0';
-		}
-		if (g_term.escape_len == 2) {
-			if (c == '[') return; /* CSI: collect params */
-			if (c == ']') {
-				/* OSC: ESC ] — consume until BEL or ESC \ */
-				g_term.osc_mode = TRUE;
-				g_term.escape_mode = FALSE;
-				g_term.escape_len = 0;
-				return;
-			}
-			if (c == '(' || c == ')' || c == '*' || c == '+') {
-				/* Charset designation: ESC ( X — need one more char (the set id) */
-				return;
-			}
-			/* 2-char ESC sequence complete (ESC M, ESC D, ESC 7, ESC 8, etc.) */
-			TerminalProcessEscape();
-			g_term.escape_mode = FALSE; g_term.escape_len = 0;
-			return;
-		}
-		/* 3-char charset designation: ESC ( X — consume the set-id char silently */
-		if (g_term.escape_len == 3) {
-			char sec = g_term.escape_seq[1];
-			if (sec == '(' || sec == ')' || sec == '*' || sec == '+') {
-				g_term.escape_mode = FALSE; g_term.escape_len = 0;
-				return;
-			}
-		}
-		/* CSI: done on letter terminator */
-		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '@' || c == '`') {
-			TerminalProcessEscape();
-			g_term.escape_mode = FALSE; g_term.escape_len = 0;
-		}
-		return;
-	}
-
-	if (c == 0x1B) {
-		g_term.escape_mode = TRUE; g_term.escape_len = 0;
-		g_term.escape_seq[g_term.escape_len++] = c;
-		g_term.escape_seq[g_term.escape_len] = '\0';
-		return;
-	}
-
-	if (c == '\a') return;
-	if (c == '\r') { g_term.cursor_x = 0; return; }
-
-	if (c == '\n') {
-		/* LF: also reset cursor_x. PTY ONLCR should give us \r\n, but bare \n
-		 * from some sequences needs to land at column 0 to avoid garbling. */
-		g_term.cursor_x = 0;
-		if (g_term.cursor_y >= g_term.scroll_bottom)
-			TerminalScrollUp();
-		else
-			g_term.cursor_y++;
-		return;
-	}
-
-	if (c == '\b') { if (g_term.cursor_x > 0) g_term.cursor_x--; return; }
-
-	if (c == '\t') {
-		int nx = (g_term.cursor_x + 8) & ~7;
-		if (nx >= TERM_WIDTH) nx = TERM_WIDTH - 1;
-		while (g_term.cursor_x < nx)
-			g_term.screen[g_term.cursor_y][g_term.cursor_x++] = ' ';
-		return;
-	}
-
-	if ((unsigned char)c >= 32) {
-		if (g_term.cursor_x >= TERM_WIDTH) {
-			g_term.cursor_x = 0;
-			if (g_term.cursor_y >= g_term.scroll_bottom) TerminalScrollUp();
-			else g_term.cursor_y++;
-		}
-		g_term.screen[g_term.cursor_y][g_term.cursor_x++] = c;
-	}
 }
 
 static void TerminalProcessData(const unsigned char *data, int len)
 {
-	for (int i = 0; i < len; i++) {
-		TerminalPutChar((char)data[i]);
+	const char *p;
+	size_t remaining;
+
+	if (!g_term.vt || !g_term.screen || !data || len <= 0)
+		return;
+
+	p = (const char *)data;
+	remaining = (size_t)len;
+
+	while (remaining > 0) {
+		size_t used = vterm_input_write(g_term.vt, p, remaining);
+		if (used == 0)
+			break;
+		p += used;
+		remaining -= used;
 	}
-	
-	if (g_term.hWnd)
-		InvalidateRect(g_term.hWnd, NULL, FALSE);
+
+	vterm_screen_flush_damage(g_term.screen);
+	TerminalFlushOutput();
+}
+
+static VTermModifier terminal_current_mods(void)
+{
+	VTermModifier mods = VTERM_MOD_NONE;
+
+	if (GetKeyState(VK_SHIFT) & 0x8000)
+		mods |= VTERM_MOD_SHIFT;
+	if (GetKeyState(VK_CONTROL) & 0x8000)
+		mods |= VTERM_MOD_CTRL;
+	if (GetKeyState(VK_MENU) & 0x8000)
+		mods |= VTERM_MOD_ALT;
+	return mods;
+}
+
+static void TerminalCharInput(WPARAM wParam, VTermModifier mods)
+{
+	uint32_t cp = (uint32_t)wParam;
+
+	if (!g_term.vt)
+		return;
+
+	if (cp >= 0xd800 && cp <= 0xdbff) {
+		g_term.pending_high = (uint16_t)cp;
+		return;
+	}
+	if (cp >= 0xdc00 && cp <= 0xdfff) {
+		if (!g_term.pending_high) {
+			g_term.pending_high = 0;
+			return;
+		}
+		cp = 0x10000 + ((uint32_t)(g_term.pending_high - 0xd800) << 10) + (cp - 0xdc00);
+		g_term.pending_high = 0;
+	} else {
+		g_term.pending_high = 0;
+	}
+
+	if (cp == 0)
+		return;
+
+	TerminalResetScrollOnInput();
+	vterm_keyboard_unichar(g_term.vt, cp, mods);
+	TerminalFlushOutput();
+}
+
+static void TerminalPasteClipboard(void)
+{
+	HANDLE hData;
+	const wchar_t *txt;
+	const wchar_t *p;
+	int batch = 0;
+
+	if (!g_term.vt || !g_term.hWnd)
+		return;
+	if (!OpenClipboard(g_term.hWnd))
+		return;
+
+	hData = GetClipboardData(CF_UNICODETEXT);
+	if (!hData) {
+		CloseClipboard();
+		return;
+	}
+
+	txt = (const wchar_t *)GlobalLock(hData);
+	if (!txt) {
+		CloseClipboard();
+		return;
+	}
+
+	TerminalResetScrollOnInput();
+	vterm_keyboard_start_paste(g_term.vt);
+
+	for (p = txt; *p; p++) {
+		uint32_t cp = (uint32_t)*p;
+
+		if (cp >= 0xd800 && cp <= 0xdbff && p[1] >= 0xdc00 && p[1] <= 0xdfff) {
+			cp = 0x10000 + ((cp - 0xd800) << 10) + ((uint32_t)p[1] - 0xdc00);
+			p++;
+		}
+
+		if (cp == '\r') {
+			if (p[1] == '\n')
+				p++;
+			cp = '\r';
+		} else if (cp == '\n') {
+			cp = '\r';
+		}
+
+		vterm_keyboard_unichar(g_term.vt, cp, VTERM_MOD_NONE);
+		if (++batch >= 1024) {
+			TerminalFlushOutput();
+			batch = 0;
+		}
+	}
+
+	vterm_keyboard_end_paste(g_term.vt);
+	TerminalFlushOutput();
+	GlobalUnlock(hData);
+	CloseClipboard();
+}
+
+static BOOL TerminalHandleSpecialKey(UINT vk, LPARAM lParam)
+{
+	VTermKey key = VTERM_KEY_NONE;
+	VTermModifier mods;
+	BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+	BOOL shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+	BOOL alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+	if (!g_term.vt)
+		return FALSE;
+
+	if (ctrl && shift && vk == 'V') {
+		/* Auto-repeat must not paste the clipboard repeatedly. */
+		if (!(lParam & (1 << 30)))
+			TerminalPasteClipboard();
+		g_term.suppress_char = TRUE;
+		return TRUE;
+	}
+	if (shift && vk == VK_INSERT) {
+		if (!(lParam & (1 << 30)))
+			TerminalPasteClipboard();
+		g_term.suppress_char = TRUE;
+		return TRUE;
+	}
+	if (alt && vk == VK_F4)
+		return FALSE;
+
+	switch (vk) {
+	case VK_RETURN:
+		key = (lParam & (1 << 24)) ? VTERM_KEY_KP_ENTER : VTERM_KEY_ENTER;
+		break;
+	case VK_TAB:
+		key = VTERM_KEY_TAB;
+		break;
+	case VK_BACK:
+		key = VTERM_KEY_BACKSPACE;
+		break;
+	case VK_ESCAPE:
+		key = VTERM_KEY_ESCAPE;
+		break;
+	case VK_UP:
+		key = VTERM_KEY_UP;
+		break;
+	case VK_DOWN:
+		key = VTERM_KEY_DOWN;
+		break;
+	case VK_LEFT:
+		key = VTERM_KEY_LEFT;
+		break;
+	case VK_RIGHT:
+		key = VTERM_KEY_RIGHT;
+		break;
+	case VK_HOME:
+		key = VTERM_KEY_HOME;
+		break;
+	case VK_END:
+		key = VTERM_KEY_END;
+		break;
+	case VK_INSERT:
+		key = VTERM_KEY_INS;
+		break;
+	case VK_DELETE:
+		key = VTERM_KEY_DEL;
+		break;
+	case VK_PRIOR:
+		key = VTERM_KEY_PAGEUP;
+		break;
+	case VK_NEXT:
+		key = VTERM_KEY_PAGEDOWN;
+		break;
+	default:
+		if (vk >= VK_F1 && vk <= VK_F12)
+			key = VTERM_KEY_FUNCTION(vk - VK_F1 + 1);
+		break;
+	}
+
+	if (key == VTERM_KEY_NONE)
+		return FALSE;
+
+	mods = terminal_current_mods();
+	TerminalResetScrollOnInput();
+	vterm_keyboard_key(g_term.vt, key, mods);
+	TerminalFlushOutput();
+
+	if (vk == VK_RETURN || vk == VK_TAB || vk == VK_BACK)
+		g_term.suppress_char = TRUE;
+
+	return TRUE;
+}
+
+static void TerminalMouseCell(LPARAM lParam, int *row, int *col)
+{
+	int x = GET_X_LPARAM(lParam);
+	int y = GET_Y_LPARAM(lParam);
+	int cw = g_term.char_w > 0 ? g_term.char_w : CHAR_WIDTH;
+	int ch = g_term.char_h > 0 ? g_term.char_h : CHAR_HEIGHT;
+
+	*col = x / cw;
+	*row = y / ch;
+	if (*col < 0) *col = 0;
+	if (*row < 0) *row = 0;
+	if (*col >= g_term.cols) *col = g_term.cols - 1;
+	if (*row >= g_term.rows) *row = g_term.rows - 1;
+}
+
+static void TerminalMouseButton(int button, BOOL pressed)
+{
+	POINT pt;
+	int row, col;
+	VTermModifier mods;
+
+	if (!g_term.vt || !g_term.mouse_mode)
+		return;
+
+	GetCursorPos(&pt);
+	ScreenToClient(g_term.hWnd, &pt);
+	TerminalMouseCell(MAKELPARAM(pt.x, pt.y), &row, &col);
+	mods = terminal_current_mods();
+	vterm_mouse_move(g_term.vt, row, col, mods);
+	vterm_mouse_button(g_term.vt, button, pressed ? true : false, mods);
+	TerminalFlushOutput();
 }
 
 static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -986,135 +1700,208 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 	switch (message) {
 	case WM_CREATE:
 		g_term.hWnd = hWnd;
-		TerminalInit();
-		/* Create fixed-pitch font matching PuTTY style */
-		g_term.hFont = CreateFont(
-			-TERM_FONT_SIZE,        /* Height - negative for character height */
-			0,                      /* Width - 0 for default */
-			0, 0,                   /* Escapement and orientation */
-			FW_NORMAL,              /* Weight */
-			FALSE,                  /* Italic */
-			FALSE,                  /* Underline */
-			FALSE,                  /* StrikeOut */
-			DEFAULT_CHARSET,        /* Charset */
-			OUT_OUTLINE_PRECIS,     /* OutPrecision */
-			CLIP_DEFAULT_PRECIS,    /* ClipPrecision */
-			CLEARTYPE_QUALITY,      /* Quality - ClearType for smooth text */
-			FIXED_PITCH | FF_MODERN,/* PitchAndFamily */
-			"Consolas");            /* FaceName */
-		
-		/* Measure actual character size from font metrics */
-		{
-			HDC hdc = GetDC(hWnd);
-			HFONT hOldFont = (HFONT)SelectObject(hdc, g_term.hFont);
-			TEXTMETRIC tm;
-			GetTextMetrics(hdc, &tm);
-			g_term.char_w = tm.tmAveCharWidth;
-			g_term.char_h = tm.tmHeight + tm.tmExternalLeading;
-			SelectObject(hdc, hOldFont);
-			ReleaseDC(hWnd, hdc);
+		if (!TerminalCreateResources()) {
+			TerminalDestroyResources();
+			return -1;
 		}
-		
-		/* Resize window to fit exactly TERM_WIDTH x TERM_HEIGHT characters */
+		TerminalResetContent();
+
+		/* Resize window to fit TERM_WIDTH x TERM_HEIGHT characters */
 		{
 			int client_w = TERM_WIDTH * g_term.char_w;
 			int client_h = TERM_HEIGHT * g_term.char_h;
-			RECT wr = {0, 0, client_w, client_h};
-			AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME, FALSE);
+			RECT wr = { 0, 0, client_w, client_h };
+			DWORD style = (DWORD)GetWindowLong(hWnd, GWL_STYLE);
+			DWORD exstyle = (DWORD)GetWindowLong(hWnd, GWL_EXSTYLE);
+			AdjustWindowRectEx(&wr, style, FALSE, exstyle);
 			SetWindowPos(hWnd, NULL, 0, 0,
 				wr.right - wr.left, wr.bottom - wr.top,
 				SWP_NOMOVE | SWP_NOZORDER);
 		}
-		
-		/* Start cursor blink timer */
+
 		SetTimer(hWnd, 1, CURSOR_BLINK_MS, NULL);
 		return 0;
-		
+
 	case WM_PAINT:
 		TerminalPaint(hWnd);
 		return 0;
-		
+
+	case WM_SIZE:
+		if (wParam == SIZE_MINIMIZED || !g_term.vt)
+			return 0;
+		{
+			int width = LOWORD(lParam);
+			int height = HIWORD(lParam);
+			int cw = g_term.char_w > 0 ? g_term.char_w : CHAR_WIDTH;
+			int ch = g_term.char_h > 0 ? g_term.char_h : CHAR_HEIGHT;
+			int cols = width / cw;
+			int rows = height / ch;
+
+			if (cols < 1) cols = 1;
+			if (rows < 1) rows = 1;
+
+			if (cols != g_term.cols || rows != g_term.rows) {
+				g_term.cols = cols;
+				g_term.rows = rows;
+				g_term.scroll_offset = 0;
+				vterm_set_size(g_term.vt, rows, cols);
+				vterm_screen_flush_damage(g_term.screen);
+				InvalidateRect(hWnd, NULL, FALSE);
+				if (g_conn_ctx.connected && g_conn.connected)
+					mactelnet_send_resize(&g_conn, cols, rows);
+			}
+		}
+		return 0;
+
+	case WM_GETMINMAXINFO:
+		{
+			MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+			int cw = g_term.char_w > 0 ? g_term.char_w : CHAR_WIDTH;
+			int ch = g_term.char_h > 0 ? g_term.char_h : CHAR_HEIGHT;
+			RECT wr = { 0, 0, cw * 20, ch * 5 };
+			DWORD style = (DWORD)GetWindowLong(hWnd, GWL_STYLE);
+			DWORD exstyle = (DWORD)GetWindowLong(hWnd, GWL_EXSTYLE);
+			AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+			mmi->ptMinTrackSize.x = wr.right - wr.left;
+			mmi->ptMinTrackSize.y = wr.bottom - wr.top;
+		}
+		return 0;
+
+	case WM_SETFOCUS:
+		if (g_term.vt && g_term.state) {
+			vterm_state_focus_in(g_term.state);
+			TerminalFlushOutput();
+		}
+		g_term.cursor_blink_on = TRUE;
+		terminal_invalidate_cursor_cell();
+		return 0;
+
+	case WM_KILLFOCUS:
+		if (g_term.vt && g_term.state) {
+			vterm_state_focus_out(g_term.state);
+			TerminalFlushOutput();
+		}
+		return 0;
+
 	case WM_CHAR:
-		/* Send character to server */
-		if (g_conn_ctx.connected && g_conn.connected) {
-			unsigned char c = (unsigned char)wParam;
-			mactelnet_send(&g_conn, &c, 1);
-			/* Debug: show last sent byte in title */
-			{
-				char title[64];
-				snprintf(title, sizeof(title), "MacConnect Terminal [sent 0x%02X]", c);
-				SetWindowText(hWnd, title);
-			}
+		if (g_term.suppress_char) {
+			g_term.suppress_char = FALSE;
+			return 0;
 		}
+		TerminalCharInput(wParam, VTERM_MOD_NONE);
 		return 0;
-		
+
+	case WM_SYSCHAR:
+		TerminalCharInput(wParam, VTERM_MOD_ALT);
+		return 0;
+
 	case WM_KEYDOWN:
-		/* Handle special keys NOT generated by WM_CHAR (arrows, etc.) */
-		/* VK_RETURN, VK_BACK, VK_TAB are handled in WM_CHAR - do NOT handle here */
-		if (g_conn_ctx.connected && g_conn.connected) {
-			unsigned char seq[8];
-			int len = 0;
-			
-			switch (wParam) {
-			case VK_UP:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = 'A';
-				len = 3;
-				break;
-			case VK_DOWN:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = 'B';
-				len = 3;
-				break;
-			case VK_RIGHT:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = 'C';
-				len = 3;
-				break;
-			case VK_LEFT:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = 'D';
-				len = 3;
-				break;
-			case VK_HOME:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = 'H';
-				len = 3;
-				break;
-			case VK_END:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = 'F';
-				len = 3;
-				break;
-			case VK_DELETE:
-				seq[0] = 0x1B; seq[1] = '['; seq[2] = '3'; seq[3] = '~';
-				len = 4;
-				break;
-			}
-			
-			if (len > 0)
-				mactelnet_send(&g_conn, seq, len);
+		if (TerminalHandleSpecialKey((UINT)wParam, lParam))
+			return 0;
+		return DefWindowProc(hWnd, message, wParam, lParam);
+
+	case WM_SYSKEYDOWN:
+		if (TerminalHandleSpecialKey((UINT)wParam, lParam))
+			return 0;
+		return DefWindowProc(hWnd, message, wParam, lParam);
+
+	case WM_KEYUP:
+	case WM_SYSKEYUP:
+		g_term.suppress_char = FALSE;
+		return 0;
+
+	case WM_LBUTTONDOWN:
+	case WM_RBUTTONDOWN:
+	case WM_MBUTTONDOWN:
+		SetFocus(hWnd);
+		if (g_term.mouse_mode) {
+			int button = (message == WM_LBUTTONDOWN) ? 1 : (message == WM_MBUTTONDOWN) ? 2 : 3;
+			SetCapture(hWnd);
+			TerminalMouseButton(button, TRUE);
+		} else {
+			TerminalResetScrollOnInput();
 		}
 		return 0;
-		
+
+	case WM_LBUTTONUP:
+	case WM_RBUTTONUP:
+	case WM_MBUTTONUP:
+		if (g_term.mouse_mode) {
+			int button = (message == WM_LBUTTONUP) ? 1 : (message == WM_MBUTTONUP) ? 2 : 3;
+			TerminalMouseButton(button, FALSE);
+		}
+		if (GetCapture() == hWnd)
+			ReleaseCapture();
+		return 0;
+
+	case WM_MOUSEMOVE:
+		if (g_term.vt && g_term.mouse_mode) {
+			int row, col;
+			TerminalMouseCell(lParam, &row, &col);
+			vterm_mouse_move(g_term.vt, row, col, terminal_current_mods());
+			TerminalFlushOutput();
+		}
+		return 0;
+
+	case WM_MOUSEWHEEL:
+		{
+			int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+
+			if (!g_term.vt)
+				return 0;
+
+			if (g_term.mouse_mode) {
+				POINT pt;
+				int row, col;
+				int button = delta > 0 ? 4 : 5;
+				int notches = abs(delta) / WHEEL_DELTA;
+				int i;
+				VTermModifier mods = terminal_current_mods();
+
+				if (notches < 1)
+					notches = 1;
+				pt.x = GET_X_LPARAM(lParam);
+				pt.y = GET_Y_LPARAM(lParam);
+				ScreenToClient(hWnd, &pt);
+				TerminalMouseCell(MAKELPARAM(pt.x, pt.y), &row, &col);
+				vterm_mouse_move(g_term.vt, row, col, mods);
+				for (i = 0; i < notches; i++)
+					vterm_mouse_button(g_term.vt, button, true, mods);
+				TerminalFlushOutput();
+			} else if (!g_term.altscreen) {
+				int lines = (delta / WHEEL_DELTA) * 3;
+				if (lines == 0)
+					lines = delta > 0 ? 3 : -3;
+				g_term.scroll_offset += lines;
+				if (g_term.scroll_offset < 0)
+					g_term.scroll_offset = 0;
+				if (g_term.scroll_offset > g_term.hist_count)
+					g_term.scroll_offset = g_term.hist_count;
+				InvalidateRect(hWnd, NULL, FALSE);
+			}
+		}
+		return 0;
+
 	case WM_TIMER:
-		if (wParam == 1) {
-			/* Cursor blink timer - just toggle and repaint cursor cell */
-			g_term.cursor_visible = !g_term.cursor_visible;
-			if (g_term.hWnd) {
-				RECT cursorRect;
-				cursorRect.left = g_term.cursor_x * g_term.char_w;
-				cursorRect.top = g_term.cursor_y * g_term.char_h;
-				cursorRect.right = cursorRect.left + g_term.char_w;
-				cursorRect.bottom = cursorRect.top + g_term.char_h;
-				InvalidateRect(g_term.hWnd, &cursorRect, FALSE);
+		if (wParam == 1 && g_term.vt) {
+			if (g_term.cursor_blink) {
+				g_term.cursor_blink_on = !g_term.cursor_blink_on;
+				terminal_invalidate_cursor_cell();
+			} else if (!g_term.cursor_blink_on) {
+				g_term.cursor_blink_on = TRUE;
+				terminal_invalidate_cursor_cell();
 			}
 		}
 		return 0;
-		
+
 	case WM_DESTROY:
 		KillTimer(hWnd, 1);
-		if (g_term.hFont)
-			DeleteObject(g_term.hFont);
 		g_term.hWnd = NULL;
+		TerminalDestroyResources();
 		mactelnet_disconnect(&g_conn);
 		g_conn_ctx.connected = 0;
 		return 0;
-		
+
 	default:
 		return DefWindowProc(hWnd, message, wParam, lParam);
 	}
@@ -1135,19 +1922,19 @@ static BOOL CreateTerminalWindow(void)
 	if (g_term.hWnd && IsWindow(g_term.hWnd)) {
 		/* Reuse the window but start from a blank screen so it cannot be
 		 * mistaken for the previously connected device. */
-		TerminalInit();
-		InvalidateRect(g_term.hWnd, NULL, TRUE);
+		TerminalResetContent();
 		SetForegroundWindow(g_term.hWnd);
+		SetFocus(g_term.hWnd);
 		return TRUE;
 	}
-	
+
 	int width = TERM_WIDTH * CHAR_WIDTH + 20;
 	int height = TERM_HEIGHT * CHAR_HEIGHT + 40;
-	
+
 	g_term.hWnd = CreateWindow(
 		"MacConnectTerminal",
-		"MacConnect Terminal",
-		WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME,
+		TERM_DEFAULT_TITLE,
+		WS_OVERLAPPEDWINDOW,
 		CW_USEDEFAULT, CW_USEDEFAULT, width, height,
 		NULL, NULL, hInst, NULL);
 	
@@ -1168,6 +1955,7 @@ static void OnDataReceived(const unsigned char *data, int len, void *userdata)
 	struct conn_context *ctx = (struct conn_context *)userdata;
 	
 	/* Post message to main thread to update terminal */
+	(void)ctx;
 	unsigned char *buf = malloc(len);
 	if (buf) {
 		memcpy(buf, data, len);
@@ -1179,6 +1967,7 @@ static void OnStatusChanged(int status, const char *msg, void *userdata)
 {
 	struct conn_context *ctx = (struct conn_context *)userdata;
 	
+	(void)ctx;
 	PostMessage(hMainWnd, WM_CONNECTION_STATUS, (WPARAM)status, (LPARAM)_strdup(msg));
 }
 
@@ -1276,7 +2065,7 @@ static void OnConnect(int item_index)
 	/* Connect */
 	SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connecting...");
 	
-	if (mactelnet_connect(&g_conn, mac, 5, if_index) < 0) {
+	if (mactelnet_connect(&g_conn, mac, 5, if_index, g_term.cols, g_term.rows) < 0) {
 		MessageBox(hMainWnd, "Failed to connect to device.\nPlease check the MAC address and try again.", 
 			"Connection Failed", MB_OK | MB_ICONERROR);
 		if (g_term.hWnd) {
@@ -1371,15 +2160,11 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 	case WM_CHAR:
 		/* Forward keyboard input to active terminal connection
 		 * (handles case when main window has focus instead of terminal) */
-		if (g_conn_ctx.connected && g_conn.connected && g_term.hWnd) {
-			unsigned char c = (unsigned char)wParam;
-			mactelnet_send(&g_conn, &c, 1);
-			/* Debug: show last sent byte in title */
-			{
-				char title[64];
-				snprintf(title, sizeof(title), "MacConnect Terminal [sent 0x%02X]", c);
-				SetWindowText(g_term.hWnd, title);
-			}
+		if (g_conn_ctx.connected && g_conn.connected && g_term.vt) {
+			if (g_term.suppress_char)
+				g_term.suppress_char = FALSE;
+			else
+				TerminalCharInput(wParam, VTERM_MOD_NONE);
 		}
 		return 0;
 	
