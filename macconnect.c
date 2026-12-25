@@ -18,12 +18,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <ipifcons.h>
 
 #include "protocol.h"
 #include "interfaces.h"
 #include "utils.h"
 #include "mndp.h"
 #include "mactelnet_conn.h"
+#include "ssh_conn.h"
 #include "vterm.h"
 
 #pragma comment(lib, "comctl32.lib")
@@ -45,6 +48,11 @@
 #define IDC_CONNECT_BTN 106
 #define IDC_REFRESH_BTN 107
 #define IDC_DEVICE_LIST 108
+#define IDC_PROTO_COMBO 109
+#define IDC_PORT_EDIT 110
+#define IDC_USER_EDIT 111
+#define IDC_PASS_EDIT 112
+#define IDC_IFACE_COMBO 113
 
 #define WM_MNDP_COMPLETE (WM_USER + 1)
 #define WM_TERMINAL_DATA (WM_USER + 2)
@@ -70,6 +78,11 @@
 #define CURSOR_BLINK_MS 500
 #define SCROLLBACK_LINES 500
 #define TERM_DEFAULT_TITLE "MacConnect Terminal"
+
+enum connect_protocol {
+	PROTO_MACTELNET = 0,
+	PROTO_SSH = 1
+};
 
 /* Device info structure */
 struct device_info {
@@ -143,6 +156,13 @@ struct terminal {
 	/* Input state */
 	BOOL suppress_char;
 	uint16_t pending_high;
+	/* Interactive password prompt during SSH authentication */
+	BOOL pwd_active;
+	BOOL pwd_done;
+	BOOL pwd_cancelled;
+	char *pwd_buf;
+	size_t pwd_buf_len;
+	size_t pwd_pos;
 	/* Responses / key bytes queued from libvterm output callback */
 	char *out_buf;
 	size_t out_len;
@@ -161,10 +181,25 @@ struct conn_context {
 static HINSTANCE hInst;
 static HWND hMainWnd;
 static HWND hDeviceList;
-static HWND hMacEdit;
+static HWND hAddrEdit;
 static HWND hConnectBtn;
 static HWND hRefreshBtn;
 static HWND hStatusBar;
+static HWND hProtoCombo;
+static HWND hPortEdit;
+static HWND hUserEdit;
+static HWND hPassEdit;
+static HWND hIfaceCombo;
+static HWND hAddrLabel;
+static HWND hProtoLabel;
+static HWND hPortLabel;
+static HWND hUserLabel;
+static HWND hPassLabel;
+static HWND hIfaceLabel;
+static int g_protocol = PROTO_MACTELNET;
+static int g_active_protocol = PROTO_MACTELNET;
+static int g_selected_device = -1;
+static DWORD g_last_click_tick = 0;
 static struct device_info devices[MAX_DEVICES];
 static int device_count = 0;
 static CRITICAL_SECTION device_cs;
@@ -189,7 +224,18 @@ static DWORD WINAPI DiscoverThreadProc(LPVOID lpParam);
 static void AddDeviceToList(struct mndphost *host);
 static void UpdateDeviceListView(void);
 static void OnDeviceSelected(int index);
-static void OnConnect(int item_index);
+static void ApplyDeviceClick(int index, int column);
+static void SetProtocol(int proto);
+static int GetProtocol(void);
+static unsigned int GetSelectedIfIndex(void);
+static BOOL SelectInterfaceByIndex(unsigned int if_index);
+static void PopulateInterfaceCombo(void);
+static int ConnSend(const unsigned char *data, int len);
+static int ConnResize(int cols, int rows);
+static int ConnRun(int timeout_ms);
+static void ConnDisconnect(void);
+static int ConnConnected(void);
+static void OnConnect(void);
 static void FormatUptime(unsigned int uptime, char *buf, size_t buflen);
 static void CopySelectedCellToClipboard(void);
 static void CopySelectedRowToClipboard(void);
@@ -202,6 +248,8 @@ static void TerminalResetContent(void);
 static void TerminalPasteClipboard(void);
 static void TerminalCharInput(WPARAM wParam, VTermModifier mods);
 static void TerminalFlushOutput(void);
+static int TerminalPromptPassword(const char *message, char *password,
+                                  size_t password_len, void *userdata);
 static void TerminalResetScrollOnInput(void);
 static void terminal_invalidate_cursor_cell(void);
 static DWORD WINAPI TerminalThreadProc(LPVOID lpParam);
@@ -233,8 +281,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 		return FALSE;
 
 	while (GetMessage(&msg, NULL, 0, 0)) {
-		TranslateMessage(&msg);
-		DispatchMessage(&msg);
+		if (!IsDialogMessage(hMainWnd, &msg)) {
+			TranslateMessage(&msg);
+			DispatchMessage(&msg);
+		}
 	}
 
 	DeleteCriticalSection(&device_cs);
@@ -299,30 +349,78 @@ static BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 static void CreateMainControls(HWND hWnd)
 {
 	HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-	
-	/* MAC Address label and edit */
-	CreateWindow("STATIC", "MAC Address:",
+
+	/* Protocol selection (default MAC-Telnet) */
+	hProtoLabel = CreateWindow("STATIC", "Protocol:",
 		WS_VISIBLE | WS_CHILD | SS_LEFT,
-		10, 10, 80, 20, hWnd, NULL, hInst, NULL);
-	
-	hMacEdit = CreateWindow("EDIT", "",
-		WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL | ES_READONLY,
-		100, 10, 200, 20, hWnd, (HMENU)IDC_MAC_ADDRESS, hInst, NULL);
-	
+		10, 12, 58, 20, hWnd, NULL, hInst, NULL);
+
+	hProtoCombo = CreateWindow("COMBOBOX", "",
+		WS_VISIBLE | WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+		70, 10, 105, 180, hWnd, (HMENU)IDC_PROTO_COMBO, hInst, NULL);
+
+	SendMessage(hProtoCombo, CB_ADDSTRING, 0, (LPARAM)"MAC-Telnet");
+	SendMessage(hProtoCombo, CB_ADDSTRING, 0, (LPARAM)"SSH");
+	SendMessage(hProtoCombo, CB_SETCURSEL, PROTO_MACTELNET, 0);
+
+	/* Address: MAC for MAC-Telnet, IPv4/IPv6/host for SSH */
+	hAddrLabel = CreateWindow("STATIC", "MAC Address:",
+		WS_VISIBLE | WS_CHILD | SS_LEFT,
+		185, 12, 75, 20, hWnd, NULL, hInst, NULL);
+
+	hAddrEdit = CreateWindow("EDIT", "",
+		WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+		265, 10, 230, 20, hWnd, (HMENU)IDC_MAC_ADDRESS, hInst, NULL);
+
+	/* SSH-only controls */
+	hPortLabel = CreateWindow("STATIC", "Port:",
+		WS_CHILD | SS_LEFT,
+		505, 12, 34, 20, hWnd, NULL, hInst, NULL);
+
+	hPortEdit = CreateWindow("EDIT", "22",
+		WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER,
+		541, 10, 55, 20, hWnd, (HMENU)IDC_PORT_EDIT, hInst, NULL);
+
+	hUserLabel = CreateWindow("STATIC", "User:",
+		WS_CHILD | SS_LEFT,
+		606, 12, 36, 20, hWnd, NULL, hInst, NULL);
+
+	hUserEdit = CreateWindow("EDIT", "root",
+		WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+		643, 10, 70, 20, hWnd, (HMENU)IDC_USER_EDIT, hInst, NULL);
+
+	hPassLabel = CreateWindow("STATIC", "Password:",
+		WS_CHILD | SS_LEFT,
+		718, 12, 58, 20, hWnd, NULL, hInst, NULL);
+
+	hPassEdit = CreateWindow("EDIT", "",
+		WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD,
+		778, 10, 102, 20, hWnd, (HMENU)IDC_PASS_EDIT, hInst, NULL);
+
+	hIfaceLabel = CreateWindow("STATIC", "Interface:",
+		WS_CHILD | SS_LEFT,
+		10, 42, 65, 20, hWnd, NULL, hInst, NULL);
+
+	hIfaceCombo = CreateWindow("COMBOBOX", "",
+		WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+		78, 40, 270, 180, hWnd, (HMENU)IDC_IFACE_COMBO, hInst, NULL);
+
+	PopulateInterfaceCombo();
+
 	/* Connect button */
 	hConnectBtn = CreateWindow("BUTTON", "Connect",
-		WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-		320, 8, 100, 26, hWnd, (HMENU)IDC_CONNECT_BTN, hInst, NULL);
-	
+		WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+		360, 38, 100, 26, hWnd, (HMENU)IDC_CONNECT_BTN, hInst, NULL);
+
 	/* Refresh button */
 	hRefreshBtn = CreateWindow("BUTTON", "Refresh",
-		WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-		430, 8, 100, 26, hWnd, (HMENU)IDC_REFRESH_BTN, hInst, NULL);
-	
+		WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+		470, 38, 100, 26, hWnd, (HMENU)IDC_REFRESH_BTN, hInst, NULL);
+
 	/* Device list view */
 	hDeviceList = CreateWindow(WC_LISTVIEW, "",
-		WS_VISIBLE | WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-		10, 50, 860, 450, hWnd, (HMENU)IDC_DEVICE_LIST, hInst, NULL);
+		WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+		10, 78, 860, 450, hWnd, (HMENU)IDC_DEVICE_LIST, hInst, NULL);
 	
 	ListView_SetExtendedListViewStyle(hDeviceList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
 	
@@ -385,7 +483,18 @@ static void CreateMainControls(HWND hWnd)
 	SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Ready");
 	
 	/* Set fonts */
-	SendMessage(hMacEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hProtoLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hProtoCombo, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hAddrLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hAddrEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hPortLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hPortEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hUserLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hUserEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hPassLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hPassEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hIfaceLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+	SendMessage(hIfaceCombo, WM_SETFONT, (WPARAM)hFont, TRUE);
 	SendMessage(hConnectBtn, WM_SETFONT, (WPARAM)hFont, TRUE);
 	SendMessage(hRefreshBtn, WM_SETFONT, (WPARAM)hFont, TRUE);
 	SendMessage(hDeviceList, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -395,8 +504,8 @@ static void CreateMainControls(HWND hWnd)
 static void ResizeControls(HWND hWnd, int width, int height)
 {
 	if (hDeviceList)
-		SetWindowPos(hDeviceList, NULL, 10, 50, width - 40, height - 130, SWP_NOZORDER);
-	
+		SetWindowPos(hDeviceList, NULL, 10, 78, width - 40, height - 110, SWP_NOZORDER);
+
 	if (hStatusBar)
 		SendMessage(hStatusBar, WM_SIZE, 0, 0);
 }
@@ -549,6 +658,7 @@ static void RefreshDeviceList(void)
 	ListView_DeleteAllItems(hDeviceList);
 	EnterCriticalSection(&device_cs);
 	device_count = 0;
+	g_selected_device = -1;
 	LeaveCriticalSection(&device_cs);
 	
 	SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Discovering devices...");
@@ -561,13 +671,184 @@ static void RefreshDeviceList(void)
 	hDiscoverThread = CreateThread(NULL, 0, DiscoverThreadProc, NULL, 0, NULL);
 }
 
+/* Insert an interface entry in ascending numeric ifindex order, keeping
+ * "Auto" (0) at position 0. Returns the new or existing item index. */
+static int InterfaceComboAddSorted(unsigned int if_index, const char *label)
+{
+	int count = (int)SendMessage(hIfaceCombo, CB_GETCOUNT, 0, 0);
+	int i, pos;
+
+	for (i = 1; i < count; i++) {
+		unsigned int other = (unsigned int)SendMessage(hIfaceCombo, CB_GETITEMDATA, i, 0);
+
+		if (other == if_index)
+			return i;
+		if (other > if_index)
+			break;
+	}
+
+	pos = (int)SendMessage(hIfaceCombo, CB_INSERTSTRING, i, (LPARAM)label);
+	if (pos >= 0)
+		SendMessage(hIfaceCombo, CB_SETITEMDATA, pos, (LPARAM)if_index);
+	return pos;
+}
+
+/* Populate the interface selector with local adapters (index + friendly name),
+ * sorted by ifindex. The numeric index is stored as item data so it can be
+ * used as the IPv6 sin6_scope_id for link-local fe80:: destinations. */
+static void PopulateInterfaceCombo(void)
+{
+	ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+	IP_ADAPTER_ADDRESSES *adapters = NULL, *a;
+	ULONG len = 0;
+	int idx;
+
+	SendMessage(hIfaceCombo, CB_RESETCONTENT, 0, 0);
+	idx = (int)SendMessage(hIfaceCombo, CB_ADDSTRING, 0, (LPARAM)"Auto");
+	if (idx >= 0)
+		SendMessage(hIfaceCombo, CB_SETITEMDATA, idx, 0);
+
+	if (GetAdaptersAddresses(AF_UNSPEC, flags, NULL, NULL, &len) == ERROR_BUFFER_OVERFLOW)
+		adapters = (IP_ADAPTER_ADDRESSES *)calloc(1, len);
+
+	if (adapters &&
+	    GetAdaptersAddresses(AF_UNSPEC, flags, NULL, adapters, &len) == NO_ERROR) {
+		for (a = adapters; a; a = a->Next) {
+			unsigned int ifidx;
+			char name[256] = "";
+			char label[320];
+
+			if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+				continue;
+
+			ifidx = a->Ipv6IfIndex ? a->Ipv6IfIndex : a->IfIndex;
+			if (!ifidx)
+				continue;
+
+			if (a->FriendlyName && a->FriendlyName[0]) {
+				WideCharToMultiByte(CP_ACP, 0, a->FriendlyName, -1,
+				                    name, sizeof(name), NULL, NULL);
+			}
+
+			snprintf(label, sizeof(label), "%u: %s", ifidx, name);
+			InterfaceComboAddSorted(ifidx, label);
+		}
+	}
+
+	free(adapters);
+	SendMessage(hIfaceCombo, CB_SETCURSEL, 0, 0);
+}
+
+static int GetProtocol(void)
+{
+	return g_protocol;
+}
+
+static void SetProtocol(int proto)
+{
+	BOOL ssh = (proto == PROTO_SSH) ? TRUE : FALSE;
+	int show = ssh ? SW_SHOW : SW_HIDE;
+
+	g_protocol = proto;
+	SendMessage(hProtoCombo, CB_SETCURSEL, proto, 0);
+	SetWindowText(hAddrLabel, ssh ? "Host / IP:" : "MAC Address:");
+
+	ShowWindow(hPortLabel, show);
+	ShowWindow(hPortEdit, show);
+	ShowWindow(hUserLabel, show);
+	ShowWindow(hUserEdit, show);
+	ShowWindow(hPassLabel, show);
+	ShowWindow(hPassEdit, show);
+	ShowWindow(hIfaceLabel, show);
+	ShowWindow(hIfaceCombo, show);
+
+	InvalidateRect(hMainWnd, NULL, TRUE);
+}
+
+static unsigned int GetSelectedIfIndex(void)
+{
+	int idx = (int)SendMessage(hIfaceCombo, CB_GETCURSEL, 0, 0);
+
+	if (idx < 0)
+		return 0;
+	return (unsigned int)SendMessage(hIfaceCombo, CB_GETITEMDATA, idx, 0);
+}
+
+static BOOL SelectInterfaceByIndex(unsigned int if_index)
+{
+	int count, i;
+	char label[64];
+
+	if (!if_index) {
+		SendMessage(hIfaceCombo, CB_SETCURSEL, 0, 0);
+		return TRUE;
+	}
+
+	count = (int)SendMessage(hIfaceCombo, CB_GETCOUNT, 0, 0);
+	for (i = 0; i < count; i++) {
+		if ((unsigned int)SendMessage(hIfaceCombo, CB_GETITEMDATA, i, 0) == if_index) {
+			SendMessage(hIfaceCombo, CB_SETCURSEL, i, 0);
+			return TRUE;
+		}
+	}
+
+	/* Keep the discovered interface selectable even if enumeration missed it */
+	snprintf(label, sizeof(label), "%u", if_index);
+	i = InterfaceComboAddSorted(if_index, label);
+	if (i >= 0) {
+		SendMessage(hIfaceCombo, CB_SETCURSEL, i, 0);
+		return TRUE;
+	}
+	return FALSE;
+}
+
 /* Device selection */
+static void ApplyDeviceClick(int index, int column)
+{
+	struct device_info *dev;
+
+	if (index < 0 || index >= device_count)
+		return;
+
+	g_selected_device = index;
+	dev = &devices[index];
+
+	if (column == COL_MAC) {
+		SetWindowText(hAddrEdit, dev->mac_str);
+		SetProtocol(PROTO_MACTELNET);
+	} else if (column == COL_IP && dev->ip_str[0]) {
+		SetWindowText(hAddrEdit, dev->ip_str);
+		SetProtocol(PROTO_SSH);
+		SendMessage(hIfaceCombo, CB_SETCURSEL, 0, 0);
+	} else if (column == COL_IPV6_LOCAL && dev->ipv6_local_str[0]) {
+		SetWindowText(hAddrEdit, dev->ipv6_local_str);
+		SetProtocol(PROTO_SSH);
+		SelectInterfaceByIndex(dev->if_index);
+	} else {
+		/* Row selected via keyboard or another column: follow the active protocol */
+		if (GetProtocol() == PROTO_MACTELNET) {
+			SetWindowText(hAddrEdit, dev->mac_str);
+		} else {
+			if (dev->ipv6_local_str[0]) {
+				SetWindowText(hAddrEdit, dev->ipv6_local_str);
+				SelectInterfaceByIndex(dev->if_index);
+			} else if (dev->ip_str[0]) {
+				SetWindowText(hAddrEdit, dev->ip_str);
+			}
+		}
+	}
+}
+
 static void OnDeviceSelected(int index)
 {
 	if (index < 0 || index >= device_count)
 		return;
-	
-	SetWindowText(hMacEdit, devices[index].mac_str);
+
+	/* NM_CLICK already handled the exact column that was clicked */
+	if ((GetTickCount() - g_last_click_tick) < 200)
+		return;
+
+	ApplyDeviceClick(index, -1);
 }
 
 /* Copy functions */
@@ -1215,13 +1496,13 @@ static void TerminalFlushOutput(void)
 	if (g_term.out_len == 0)
 		return;
 
-	if (g_conn_ctx.connected && g_conn.connected) {
+	if (g_conn_ctx.connected && ConnConnected()) {
 		while (off < g_term.out_len) {
 			size_t chunk = g_term.out_len - off;
 
 			if (chunk > 1024)
 				chunk = 1024;
-			if (mactelnet_send(&g_conn, (const unsigned char *)g_term.out_buf + off, (int)chunk) < 0)
+			if (ConnSend((const unsigned char *)g_term.out_buf + off, (int)chunk) < 0)
 				break;
 			off += chunk;
 		}
@@ -1604,6 +1885,73 @@ static void TerminalPaint(HWND hWnd)
 	EndPaint(hWnd, &ps);
 }
 
+static void TerminalPwdEcho(const char *s)
+{
+	TerminalProcessData((const unsigned char *)s, (int)strlen(s));
+}
+
+static void TerminalPwdChar(uint32_t cp)
+{
+	if (!g_term.pwd_active || !g_term.pwd_buf)
+		return;
+	if (cp < 0x20 || cp > 0x7e)
+		return;
+	if (g_term.pwd_pos + 1 >= g_term.pwd_buf_len)
+		return;
+
+	g_term.pwd_buf[g_term.pwd_pos++] = (char)cp;
+	g_term.pwd_buf[g_term.pwd_pos] = '\0';
+	TerminalPwdEcho("*");
+}
+
+/* Prompt for a password inside the terminal window during SSH authentication.
+ * Runs a nested message loop restricted to the terminal so the main window
+ * cannot be clicked while libssh2 is waiting for the reply. */
+static int TerminalPromptPassword(const char *message, char *password,
+                                  size_t password_len, void *userdata)
+{
+	MSG msg;
+
+	(void)userdata;
+	if (!g_term.vt || !g_term.hWnd)
+		return -1;
+
+	if (message && message[0])
+		TerminalPwdEcho(message);
+
+	g_term.pwd_active = TRUE;
+	g_term.pwd_done = FALSE;
+	g_term.pwd_cancelled = FALSE;
+	g_term.pwd_buf = password;
+	g_term.pwd_buf_len = password_len;
+	g_term.pwd_pos = 0;
+	password[0] = '\0';
+
+	EnableWindow(hMainWnd, FALSE);
+	SetForegroundWindow(g_term.hWnd);
+	SetFocus(g_term.hWnd);
+
+	while (!g_term.pwd_done && !g_term.pwd_cancelled) {
+		if (!g_term.hWnd || !IsWindow(g_term.hWnd)) {
+			g_term.pwd_cancelled = TRUE;
+			break;
+		}
+		if (GetMessage(&msg, NULL, 0, 0) <= 0) {
+			g_term.pwd_cancelled = TRUE;
+			break;
+		}
+		if (msg.hwnd == g_term.hWnd || IsChild(g_term.hWnd, msg.hwnd)) {
+			TranslateMessage(&msg);
+			DispatchMessage(&msg);
+		}
+	}
+
+	EnableWindow(hMainWnd, TRUE);
+	g_term.pwd_active = FALSE;
+	g_term.pwd_buf = NULL;
+	return g_term.pwd_cancelled ? -1 : 0;
+}
+
 static void TerminalProcessData(const unsigned char *data, int len)
 {
 	const char *p;
@@ -1665,6 +2013,11 @@ static void TerminalCharInput(WPARAM wParam, VTermModifier mods)
 	if (cp == 0)
 		return;
 
+	if (g_term.pwd_active) {
+		TerminalPwdChar(cp);
+		return;
+	}
+
 	TerminalResetScrollOnInput();
 	vterm_keyboard_unichar(g_term.vt, cp, mods);
 	TerminalFlushOutput();
@@ -1690,6 +2043,19 @@ static void TerminalPasteClipboard(void)
 
 	txt = (const wchar_t *)GlobalLock(hData);
 	if (!txt) {
+		CloseClipboard();
+		return;
+	}
+
+	if (g_term.pwd_active) {
+		for (p = txt; *p; p++) {
+			if (*p == '\r' || *p == '\n')
+				break;
+			if (*p < 0x20 || *p > 0x7e)
+				continue;
+			TerminalPwdChar((uint32_t)*p);
+		}
+		GlobalUnlock(hData);
 		CloseClipboard();
 		return;
 	}
@@ -2057,6 +2423,32 @@ static BOOL TerminalHandleSpecialKey(UINT vk, LPARAM lParam)
 	if (!g_term.vt)
 		return FALSE;
 
+	if (g_term.pwd_active) {
+		if (vk == VK_RETURN) {
+			TerminalPwdEcho("\r\n");
+			g_term.pwd_done = TRUE;
+			g_term.suppress_char = TRUE;
+			return TRUE;
+		}
+		if (vk == VK_BACK) {
+			if (g_term.pwd_pos > 0) {
+				g_term.pwd_pos--;
+				g_term.pwd_buf[g_term.pwd_pos] = '\0';
+				TerminalPwdEcho("\b \b");
+			}
+			g_term.suppress_char = TRUE;
+			return TRUE;
+		}
+		if (vk == VK_ESCAPE || ((ctrl || alt) && vk == 'C')) {
+			TerminalPwdEcho("\r\n");
+			g_term.pwd_cancelled = TRUE;
+			g_term.suppress_char = TRUE;
+			return TRUE;
+		}
+		/* Let WM_CHAR deliver typed characters to TerminalPwdChar() */
+		return FALSE;
+	}
+
 	if ((ctrl && shift && vk == 'C') || (ctrl && vk == VK_INSERT)) {
 		/* Auto-repeat must not copy repeatedly. */
 		if (!(lParam & (1 << 30)))
@@ -2235,8 +2627,8 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 				vterm_set_size(g_term.vt, rows, cols);
 				vterm_screen_flush_damage(g_term.screen);
 				InvalidateRect(hWnd, NULL, FALSE);
-				if (g_conn_ctx.connected && g_conn.connected)
-					mactelnet_send_resize(&g_conn, cols, rows);
+				if (g_conn_ctx.connected && ConnConnected())
+					ConnResize(cols, rows);
 			}
 		}
 		return 0;
@@ -2494,7 +2886,7 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 		KillTimer(hWnd, 1);
 		g_term.hWnd = NULL;
 		TerminalDestroyResources();
-		mactelnet_disconnect(&g_conn);
+		ConnDisconnect();
 		g_conn_ctx.connected = 0;
 		return 0;
 
@@ -2505,11 +2897,11 @@ static LRESULT CALLBACK TerminalWndProc(HWND hWnd, UINT message, WPARAM wParam, 
 
 static DWORD WINAPI TerminalThreadProc(LPVOID lpParam)
 {
-	while (g_conn_ctx.connected && g_conn.connected) {
-		if (mactelnet_run(&g_conn, 10) < 0)
+	while (g_conn_ctx.connected && ConnConnected()) {
+		if (ConnRun(10) < 0)
 			break;
 	}
-	
+
 	return 0;
 }
 
@@ -2567,73 +2959,152 @@ static void OnStatusChanged(int status, const char *msg, void *userdata)
 	PostMessage(hMainWnd, WM_CONNECTION_STATUS, (WPARAM)status, (LPARAM)_strdup(msg));
 }
 
-/* Handle connect */
-static void OnConnect(int item_index)
+/* Transport dispatch: uses the protocol of the currently established session */
+static int ConnSend(const unsigned char *data, int len)
 {
-	char mac_str[64];
+	if (g_active_protocol == PROTO_SSH)
+		return ssh_conn_send(data, len);
+	return mactelnet_send(&g_conn, data, len);
+}
+
+static int ConnResize(int cols, int rows)
+{
+	if (g_active_protocol == PROTO_SSH)
+		return ssh_conn_send_resize(cols, rows);
+	return mactelnet_send_resize(&g_conn, cols, rows);
+}
+
+static int ConnRun(int timeout_ms)
+{
+	if (g_active_protocol == PROTO_SSH)
+		return ssh_conn_run(timeout_ms);
+	return mactelnet_run(&g_conn, timeout_ms);
+}
+
+static void ConnDisconnect(void)
+{
+	if (g_active_protocol == PROTO_SSH)
+		ssh_conn_disconnect();
+	else
+		mactelnet_disconnect(&g_conn);
+}
+
+static int ConnConnected(void)
+{
+	if (g_active_protocol == PROTO_SSH)
+		return ssh_conn_connected();
+	return g_conn.connected;
+}
+
+static BOOL host_is_ipv6_linklocal(const char *host)
+{
+	struct in6_addr a6;
+	char buf[256];
+	const char *pct = strchr(host, '%');
+	size_t n = pct ? (size_t)(pct - host) : strlen(host);
+
+	if (n == 0 || n >= sizeof(buf))
+		return FALSE;
+	memcpy(buf, host, n);
+	buf[n] = '\0';
+	if (inet_pton(AF_INET6, buf, &a6) != 1)
+		return FALSE;
+
+	return (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80);
+}
+
+/* Handle connect */
+static void OnConnect(void)
+{
+	char addr[256];
+	int proto = GetProtocol();
 	unsigned char mac[ETH_ALEN];
 	unsigned int if_index = 0;
-	
-	mac_str[0] = '\0';
-	
-	/* Prefer the row the user selected: it knows which interface the
-	 * device was discovered on. */
-	if (item_index >= 0 && item_index < device_count) {
-		strncpy(mac_str, devices[item_index].mac_str, sizeof(mac_str) - 1);
-		mac_str[sizeof(mac_str) - 1] = '\0';
-		if_index = devices[item_index].if_index;
-	} else {
-		GetWindowText(hMacEdit, mac_str, sizeof(mac_str));
-	}
-	
-	if (strlen(mac_str) == 0) {
-		MessageBox(hMainWnd, "Please select a device from the list.", "Error", MB_OK | MB_ICONWARNING);
-		return;
-	}
-	
-	if (!parse_mac(mac_str, mac)) {
-		MessageBox(hMainWnd, "Invalid MAC address.", "Error", MB_OK | MB_ICONERROR);
-		return;
-	}
-	
-	/* Look up an IPv4 address for this device. When it is usable on the
-	 * selected interface, the session start is sent to it directly instead
-	 * of broadcasting it to every MAC-Telnet device on the segment. */
 	struct in_addr server_addr;
+	ssh_conn_config_t ssh_cfg;
 	int i;
-	
-	server_addr.s_addr = 0;
-	for (i = 0; i < device_count; i++) {
-		unsigned long addr;
-		
-		if (memcmp(devices[i].mac, mac, ETH_ALEN) != 0 || !devices[i].ip_str[0])
-			continue;
-		
-		addr = inet_addr(devices[i].ip_str);
-		if (addr != INADDR_NONE) {
-			server_addr.s_addr = addr;
-			break;
+
+	addr[0] = '\0';
+	GetWindowText(hAddrEdit, addr, sizeof(addr));
+
+	if (proto == PROTO_MACTELNET) {
+		if (!addr[0]) {
+			MessageBox(hMainWnd, "Please select a device from the list.", "Error", MB_OK | MB_ICONWARNING);
+			return;
 		}
+		if (!parse_mac(addr, mac)) {
+			MessageBox(hMainWnd, "Invalid MAC address.", "Error", MB_OK | MB_ICONERROR);
+			return;
+		}
+
+		/* Use the discovered interface and IPv4 unicast hint for this MAC
+		 * when available. */
+		server_addr.s_addr = 0;
+		for (i = 0; i < device_count; i++) {
+			if (memcmp(devices[i].mac, mac, ETH_ALEN) != 0)
+				continue;
+			if (!if_index)
+				if_index = devices[i].if_index;
+			if (!server_addr.s_addr && devices[i].ip_str[0]) {
+				unsigned long a = inet_addr(devices[i].ip_str);
+				if (a != INADDR_NONE)
+					server_addr.s_addr = a;
+			}
+		}
+	} else {
+		char port_str[16];
+		char *endptr = NULL;
+		unsigned long port;
+
+		GetWindowText(hPortEdit, port_str, sizeof(port_str));
+		port = strtoul(port_str, &endptr, 10);
+
+		if (!addr[0]) {
+			MessageBox(hMainWnd, "Please enter an SSH host or select a device.", "Error", MB_OK | MB_ICONWARNING);
+			return;
+		}
+		if (!port_str[0] || !endptr || *endptr != '\0' || port == 0 || port > 65535) {
+			MessageBox(hMainWnd, "Invalid SSH port.", "Error", MB_OK | MB_ICONERROR);
+			return;
+		}
+
+		if_index = GetSelectedIfIndex();
+		/* A link-local fe80:: address requires a scope id; fall back to the
+		 * interface the selected device was discovered on. */
+		if (!if_index && !strchr(addr, '%') && host_is_ipv6_linklocal(addr) &&
+		    g_selected_device >= 0 && g_selected_device < device_count)
+			if_index = devices[g_selected_device].if_index;
+
+		memset(&ssh_cfg, 0, sizeof(ssh_cfg));
+		snprintf(ssh_cfg.host, sizeof(ssh_cfg.host), "%s", addr);
+		ssh_cfg.port = (unsigned short)port;
+
+		GetWindowText(hUserEdit, ssh_cfg.username, sizeof(ssh_cfg.username));
+		if (!ssh_cfg.username[0])
+			strcpy(ssh_cfg.username, "root");
+		GetWindowText(hPassEdit, ssh_cfg.password, sizeof(ssh_cfg.password));
+		ssh_cfg.if_index = if_index;
+		ssh_cfg.password_cb = TerminalPromptPassword;
+		ssh_cfg.password_ud = NULL;
 	}
-	
+
 	/* Tear down the previous session first: end it on the device, stop the
 	 * reader thread and discard output it already queued. Otherwise the new
 	 * connection inherits the old terminal and looks like the device we
 	 * connected to before. */
 	g_conn_ctx.connected = 0;
-	
+	ConnDisconnect();
+
 	if (g_term.hWnd && IsWindow(g_term.hWnd))
 		DestroyWindow(g_term.hWnd);
 	g_term.hWnd = NULL;
-	
+
 	if (g_term.hThread) {
 		WaitForSingleObject(g_term.hThread, 2000);
 		CloseHandle(g_term.hThread);
 		g_term.hThread = NULL;
 	}
-	
-	mactelnet_disconnect(&g_conn);
-	
+
 	{
 		MSG msg;
 		while (PeekMessage(&msg, hMainWnd, WM_TERMINAL_DATA, WM_TERMINAL_DATA, PM_REMOVE))
@@ -2641,41 +3112,63 @@ static void OnConnect(int item_index)
 		while (PeekMessage(&msg, hMainWnd, WM_CONNECTION_STATUS, WM_CONNECTION_STATUS, PM_REMOVE))
 			free((void *)msg.lParam);
 	}
-	
+
 	/* Create terminal window */
 	if (!CreateTerminalWindow()) {
 		MessageBox(hMainWnd, "Failed to create terminal window.", "Error", MB_OK | MB_ICONERROR);
 		return;
 	}
-	
+
 	/* Initialize connection */
+	g_active_protocol = proto;
 	mactelnet_conn_init(&g_conn);
 	g_conn.server_ipv4 = server_addr;
 	g_conn_ctx.connected = 1;
 	g_conn_ctx.hTerminal = g_term.hWnd;
 	g_conn_ctx.conn = &g_conn;
-	
+
 	/* Set callbacks */
 	mactelnet_set_callbacks(OnDataReceived, OnStatusChanged, &g_conn_ctx);
-	
-	/* Connect */
+
 	SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connecting...");
-	
-	if (mactelnet_connect(&g_conn, mac, 5, if_index, g_term.cols, g_term.rows) < 0) {
-		MessageBox(hMainWnd, "Failed to connect to device.\nPlease check the MAC address and try again.", 
-			"Connection Failed", MB_OK | MB_ICONERROR);
-		if (g_term.hWnd) {
-			DestroyWindow(g_term.hWnd);
-			g_term.hWnd = NULL;
+
+	if (proto == PROTO_SSH) {
+		char err[256];
+		int ssh_rc;
+
+		ssh_cfg.cols = g_term.cols;
+		ssh_cfg.rows = g_term.rows;
+		ssh_rc = ssh_conn_connect(&ssh_cfg, OnDataReceived, OnStatusChanged,
+		                          &g_conn_ctx, err, sizeof(err));
+		if (ssh_rc < 0) {
+			if (g_term.hWnd) {
+				DestroyWindow(g_term.hWnd);
+				g_term.hWnd = NULL;
+			}
+			g_conn_ctx.connected = 0;
+			SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connection failed");
+			MessageBox(hMainWnd, err, "SSH Connection Failed", MB_OK | MB_ICONERROR);
+			if (ssh_rc == -2)
+				SetFocus(hPassEdit);
+			return;
 		}
-		g_conn_ctx.connected = 0;
-		SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connection failed");
-		return;
+	} else {
+		if (mactelnet_connect(&g_conn, mac, 5, if_index, g_term.cols, g_term.rows) < 0) {
+			MessageBox(hMainWnd, "Failed to connect to device.\nPlease check the MAC address and try again.",
+				"Connection Failed", MB_OK | MB_ICONERROR);
+			if (g_term.hWnd) {
+				DestroyWindow(g_term.hWnd);
+				g_term.hWnd = NULL;
+			}
+			g_conn_ctx.connected = 0;
+			SendMessage(hStatusBar, SB_SETTEXT, 0, (LPARAM)"Connection failed");
+			return;
+		}
 	}
-	
+
 	/* Start terminal thread */
 	g_term.hThread = CreateThread(NULL, 0, TerminalThreadProc, NULL, 0, NULL);
-	
+
 	if (if_index) {
 		char status[64];
 		snprintf(status, sizeof(status), "Connected (local if %u)", if_index);
@@ -2702,19 +3195,24 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 		switch (LOWORD(wParam)) {
 		case IDC_CONNECT_BTN:
 		case IDM_CONTEXT_CONNECT:
-			OnConnect(ListView_GetNextItem(hDeviceList, -1, LVNI_SELECTED));
+			OnConnect();
 			return 0;
-		
+
 		case IDC_REFRESH_BTN:
 			RefreshDeviceList();
 			return 0;
-		
+
+		case IDC_PROTO_COMBO:
+			if (HIWORD(wParam) == CBN_SELCHANGE)
+				SetProtocol((int)SendMessage(hProtoCombo, CB_GETCURSEL, 0, 0));
+			return 0;
+
 		case IDM_CONTEXT_COPY:
 			CopySelectedCellToClipboard();
 			return 0;
 		}
 		return 0;
-	
+
 	case WM_NOTIFY:
 		if (((LPNMHDR)lParam)->idFrom == IDC_DEVICE_LIST) {
 			LPNMLISTVIEW pnmv = (LPNMLISTVIEW)lParam;
@@ -2723,28 +3221,42 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 					OnDeviceSelected(pnmv->iItem);
 				}
 			}
+			if (pnmv->hdr.code == NM_CLICK) {
+				POINT pt;
+				LVHITTESTINFO hit;
+
+				GetCursorPos(&pt);
+				ScreenToClient(hDeviceList, &pt);
+				hit.pt = pt;
+				ListView_SubItemHitTest(hDeviceList, &hit);
+				if (hit.iItem >= 0) {
+					g_last_click_tick = GetTickCount();
+					ApplyDeviceClick(hit.iItem, hit.iSubItem);
+				}
+			}
 			if (pnmv->hdr.code == NM_DBLCLK) {
-				OnConnect(pnmv->iItem);
+				OnConnect();
 			}
 			if (pnmv->hdr.code == NM_RCLICK) {
 				POINT pt;
 				GetCursorPos(&pt);
 				ScreenToClient(hDeviceList, &pt);
-				
+
 				LVHITTESTINFO hit;
 				hit.pt = pt;
 				ListView_SubItemHitTest(hDeviceList, &hit);
-				
+
 				if (hit.iItem >= 0) {
 					ListView_SetItemState(hDeviceList, hit.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-					OnDeviceSelected(hit.iItem);
-					
+					g_last_click_tick = GetTickCount();
+					ApplyDeviceClick(hit.iItem, hit.iSubItem);
+
 					g_clicked_column = hit.iSubItem;
-					
+
 					HMENU hMenu = CreatePopupMenu();
 					AppendMenu(hMenu, MF_STRING, IDM_CONTEXT_COPY, "Copy");
 					AppendMenu(hMenu, MF_STRING, IDM_CONTEXT_CONNECT, "Connect");
-					
+
 					GetCursorPos(&pt);
 					TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
 					DestroyMenu(hMenu);
@@ -2752,11 +3264,11 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 			}
 		}
 		return 0;
-	
+
 	case WM_CHAR:
 		/* Forward keyboard input to active terminal connection
 		 * (handles case when main window has focus instead of terminal) */
-		if (g_conn_ctx.connected && g_conn.connected && g_term.vt) {
+		if (g_conn_ctx.connected && ConnConnected() && g_term.vt) {
 			if (g_term.suppress_char)
 				g_term.suppress_char = FALSE;
 			else
@@ -2815,7 +3327,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
 		if (hDiscoverThread) {
 			CloseHandle(hDiscoverThread);
 		}
-		mactelnet_disconnect(&g_conn);
+		ConnDisconnect();
 		PostQuitMessage(0);
 		return 0;
 	

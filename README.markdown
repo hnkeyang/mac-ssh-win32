@@ -11,7 +11,10 @@ The code handles the layer 2 UDP connection and MNDP discovery portion of the
 MAC-Telnet protocol to allow tunneling SSH connections to an SSH enabled
 MAC-Telnet server.
 
-SSH support is provided by an embedded copy of the PuTTY "plink.exe" utility.
+The GUI `macConnect.exe` supports both MAC-Telnet and SSH; its SSH transport is
+provided by the [libssh2](https://github.com/libssh2/libssh2) submodule (WinCNG
+crypto backend, statically linked). The CLI `mactelnet.exe` still uses the
+embedded PuTTY "plink.exe" utility for SSH tunneling.
 
 Parts of the code are taken from the 
 [OpenWrt libubox project](http://git.openwrt.org/?p=project/libubox.git).
@@ -40,13 +43,24 @@ If you intend to build it on other distributions or with other variants of the
 MinGW toolchain you might need to change the TOOLPATH variable in Makefile to
 suit your needs.
 
-apt-get install gcc-mingw-w64
+apt-get install gcc-mingw-w64 cmake
 
-To build MAC-SSH clone the sources and execute "make" - the resulting
-"macssh.exe" utility will be placed in the same directory.
+Clone with submodules and execute "make":
 
-Make will fetch, modify and compile PuTTY as part of the build process, this
-requires GNU wget and GNU sed on the build system.
+    git clone --recurse-submodules <this-repo>
+    make
+
+This produces `macConnect.exe` (GUI with MAC-Telnet and SSH) and
+`mactelnet.exe` (CLI). The first build configures and compiles the `libssh2`
+submodule into `libssh2/build/src/libssh2.a` using CMake and the WinCNG crypto
+backend (no external crypto library required).
+
+In `macConnect.exe`, choose the protocol from the dropdown (default
+MAC-Telnet). With SSH, enter the host/IP, port (default 22), user (default
+root), optional password and the local network interface when connecting to a
+link-local IPv6 address (`fe80::...`). Clicking a discovered device's MAC,
+IPv4 or IPv6 cell fills the corresponding address and selects the protocol;
+clicking IPv6 also selects the interface from the IfIdx column.
 
 
 Download
